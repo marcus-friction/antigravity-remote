@@ -51,7 +51,7 @@ public class RemoteSessionModule: Module {
   private static let actionNotificationIdentifier = "agy_action_required"
   private static let backgroundPollIntervalSeconds: TimeInterval = 10.0
   private static let backgroundPollScript =
-    "(function(){try{if(!window.location||window.location.origin!=='https://antigravity.google.com')return;window.__agyKeepAliveLockDesired=true;if(window.__agyInboxBridge&&typeof window.__agyInboxBridge.backgroundTick==='function'){window.__agyInboxBridge.backgroundTick(8000);}else if(window.__agyInboxBridge&&typeof window.__agyInboxBridge.refresh==='function'){window.__agyInboxBridge.refresh(false,true);}}catch(_){}})();"
+    "(function(){try{if(!window.location||window.location.origin!=='https://antigravity.google.com')return;window.__agyKeepAliveLockDesired=true;if(window.__agyInboxBridge&&typeof window.__agyInboxBridge.backgroundTick==='function'){window.__agyInboxBridge.backgroundTick(6000);}else if(window.__agyInboxBridge&&typeof window.__agyInboxBridge.refresh==='function'){window.__agyInboxBridge.refresh(false,true);}}catch(_){}})();"
   private var keepAliveEnabled: Bool = false
   private var keepAliveMinutes: Int = 0
   private var sessionActive: Bool = false

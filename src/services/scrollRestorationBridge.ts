@@ -1777,7 +1777,55 @@ export const PROJECT_OVERVIEW_SCROLL_SCRIPT = `
       requestNativeDrawerFromFrame('inbox');
     }
 
+    var lastInteractionHintAtMs = 0;
+
+    function notifyInteractionHintFromFrame() {
+      var cid = extractCurrentFrameCascadeId();
+      if (!cid) return;
+      var now = Date.now();
+      if (now - lastInteractionHintAtMs < 600) return;
+      lastInteractionHintAtMs = now;
+      try {
+        if (isWorkstationFrame && window.parent && window.parent !== window) {
+          window.parent.postMessage(
+            {
+              type: 'AGY_REMOTE_INTERACTION_HINT',
+              cascadeId: cid
+            },
+            'https://antigravity.google.com'
+          );
+        } else if (
+          isHostFrame &&
+          window.__agyInboxBridge &&
+          typeof window.__agyInboxBridge.scheduleRefresh === 'function'
+        ) {
+          window.__agyInboxBridge.scheduleRefresh(250, true);
+        }
+      } catch (_) {}
+    }
+
+    function onFrameUserActionClick(event) {
+      if (!shouldHideAntigravitySidebarInFrame()) return;
+      if (!extractCurrentFrameCascadeId()) return;
+      var target = event && event.target;
+      if (!target || typeof target.closest !== 'function') return;
+      if (target.closest('[' + THREAD_HEADER_ATTR + '="true"]')) return;
+      if (target.closest('button, [role="button"], input[type="submit"], input[type="radio"], input[type="checkbox"]')) {
+        notifyInteractionHintFromFrame();
+      }
+    }
+
+    function onFrameUserActionKeydown(event) {
+      if (!shouldHideAntigravitySidebarInFrame()) return;
+      if (!extractCurrentFrameCascadeId()) return;
+      if (!event || event.key !== 'Enter' || event.shiftKey) return;
+      notifyInteractionHintFromFrame();
+    }
+
     document.addEventListener('click', onInterceptBackToHomeClick, { capture: true });
+    document.addEventListener('click', onFrameUserActionClick, { capture: true, passive: true });
+    document.addEventListener('submit', notifyInteractionHintFromFrame, { capture: true, passive: true });
+    document.addEventListener('keydown', onFrameUserActionKeydown, { capture: true, passive: true });
     hideAntigravitySidebarNodes();
     if (document && typeof document.addEventListener === 'function') {
       document.addEventListener('DOMContentLoaded', function() {

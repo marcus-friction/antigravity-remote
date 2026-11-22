@@ -82,8 +82,153 @@ const HANDLE_ALIGNMENT_OFFSET =
   OPEN_HANDLE_RIGHT_INSET +
   HANDLE_LINE_WIDTH; // 36dp so bar starts at exact 22dp when pulling open
 const CLOSED_PARK_EXTRA_OFFSET = 16; // Extra off-screen margin so no subpixel border peeks at x=0
+const INBOX_VISIBLE_PAGE_SIZE = 60;
+const PROJECT_THREADS_VISIBLE_PAGE_SIZE = 25;
 
 const { colors } = ANTIGRAVITY_THEME;
+
+interface MemoizedThreadCardProps {
+  thread: InboxThreadItem;
+  variant: 'inbox' | 'project';
+  isCurrentThread: boolean;
+  timeBucket: number;
+  onSelect: (thread: InboxThreadItem) => void;
+  onMarkRead: (thread: InboxThreadItem) => void;
+}
+
+const MemoizedThreadCard = React.memo<MemoizedThreadCardProps>(
+  ({ thread, variant, isCurrentThread, onSelect, onMarkRead }) => {
+    const visuals = getAttentionVisuals(thread.attentionKind);
+    const relativeTime = formatRelativeTime(thread.lastModifiedAtMs);
+    const canMarkRead =
+      thread.attentionKind === 'unread' || thread.attentionKind === 'error';
+    const isProjectVariant = variant === 'project';
+    const projectLabel = !isProjectVariant
+      ? resolveThreadProjectName(thread)
+      : null;
+    const showReason =
+      thread.needsAttention ||
+      thread.attentionKind === 'running' ||
+      (isProjectVariant && Boolean(thread.attentionReason));
+
+    return (
+      <TouchableOpacity
+        style={[
+          isProjectVariant ? styles.projectThreadCard : styles.threadCard,
+          { borderLeftColor: visuals.accentColor },
+          isCurrentThread
+            ? isProjectVariant
+              ? styles.projectThreadCardActive
+              : styles.threadCardActive
+            : null,
+        ]}
+        activeOpacity={0.82}
+        onPress={() => onSelect(thread)}
+        accessibilityRole="button"
+        accessibilityLabel={
+          isProjectVariant
+            ? `Open project thread ${thread.title}`
+            : `Open thread ${thread.title}`
+        }
+      >
+        <View style={styles.cardTopRow}>
+          <View style={styles.badgesRow}>
+            <View
+              style={[
+                styles.kindBadge,
+                {
+                  backgroundColor: visuals.bgColor,
+                  borderColor: visuals.borderColor,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.kindBadgeText, { color: visuals.textColor }]}
+              >
+                {visuals.label}
+              </Text>
+            </View>
+
+            {isCurrentThread ? (
+              <View style={styles.currentBadge}>
+                <Text style={styles.currentBadgeText}>OPEN</Text>
+              </View>
+            ) : null}
+          </View>
+
+          {relativeTime ? (
+            <Text style={styles.timestampText}>{relativeTime}</Text>
+          ) : null}
+        </View>
+
+        {projectLabel ? (
+          <View style={styles.cardProjectRow} testID="inbox-card-project-row">
+            <CompactFolderIcon color={colors.textSecondary} />
+            <Text style={styles.cardProjectText} numberOfLines={1}>
+              {projectLabel}
+            </Text>
+          </View>
+        ) : null}
+
+        <Text style={styles.threadTitle} numberOfLines={2}>
+          {thread.title}
+        </Text>
+
+        {showReason ? (
+          <Text
+            style={[
+              styles.reasonText,
+              thread.attentionKind === 'approval'
+                ? styles.reasonTextApproval
+                : thread.attentionKind === 'error'
+                  ? styles.reasonTextError
+                  : thread.attentionKind === 'unread'
+                    ? styles.reasonTextUnread
+                    : thread.attentionKind === 'idle'
+                      ? styles.reasonTextIdle
+                      : null,
+            ]}
+            numberOfLines={2}
+          >
+            {thread.attentionReason}
+          </Text>
+        ) : null}
+
+        {!isProjectVariant || canMarkRead ? (
+          <View
+            style={[
+              styles.cardFooterRow,
+              isProjectVariant ? styles.projectCardFooterRow : null,
+            ]}
+          >
+            {!isProjectVariant ? (
+              <Text style={styles.metaText} numberOfLines={1}>
+                {thread.instanceName}
+              </Text>
+            ) : (
+              <View style={styles.projectFooterSpacer} />
+            )}
+
+            {canMarkRead ? (
+              <TouchableOpacity
+                style={styles.markReadChip}
+                onPress={() => onMarkRead(thread)}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  isProjectVariant
+                    ? `Mark project thread ${thread.title} as read`
+                    : `Mark ${thread.title} as read`
+                }
+              >
+                <Text style={styles.markReadChipText}>Mark read</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        ) : null}
+      </TouchableOpacity>
+    );
+  },
+);
 
 export interface LeftNavigationDrawerProps {
   visible: boolean;
@@ -385,6 +530,11 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
   defaultModeRef.current = defaultMode;
   const [activeMode, setActiveMode] = useState<DrawerMode>(defaultMode);
   const [selectedTab, setSelectedTab] = useState<InboxFilterTab>('all');
+  const [inboxVisibleLimit, setInboxVisibleLimit] = useState<number>(
+    INBOX_VISIBLE_PAGE_SIZE,
+  );
+  const [expandedProjectThreadLimits, setExpandedProjectThreadLimits] =
+    useState<Record<string, number>>({});
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
     Record<string, boolean>
   >({});
@@ -531,6 +681,8 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
     if (stage === 'hydrating') {
       lastPrimaryNavModeRef.current = 'inbox';
       setCollapsedProjectIds({});
+      setExpandedProjectThreadLimits({});
+      setInboxVisibleLimit(INBOX_VISIBLE_PAGE_SIZE);
       resetInboxScrollState();
     }
   }, [resetInboxScrollState, stage]);
@@ -1090,9 +1242,42 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
     });
   }, [searchQuery, selectedTab, snapshot.threads]);
 
+  useEffect(() => {
+    setInboxVisibleLimit(INBOX_VISIBLE_PAGE_SIZE);
+  }, [selectedTab]);
+
+  const visibleInboxThreads = useMemo(() => {
+    if (
+      searchQuery.trim().length > 0 ||
+      filteredThreads.length <= inboxVisibleLimit
+    ) {
+      return filteredThreads;
+    }
+    let minPinnedOrActiveCount = 0;
+    for (let i = 0; i < filteredThreads.length; i++) {
+      const t = filteredThreads[i];
+      if (
+        t.needsAttention ||
+        t.attentionKind === 'running' ||
+        t.isActiveThread ||
+        t.isPinned
+      ) {
+        minPinnedOrActiveCount = i + 1;
+      }
+    }
+    const effectiveLimit = Math.max(inboxVisibleLimit, minPinnedOrActiveCount);
+    return filteredThreads.slice(0, effectiveLimit);
+  }, [filteredThreads, inboxVisibleLimit, searchQuery]);
+
+  const hiddenInboxThreadCount = Math.max(
+    0,
+    filteredThreads.length - visibleInboxThreads.length,
+  );
+
   const projectGroups = useMemo(
-    () => buildProjectGroups(snapshot, activeUrl),
-    [activeUrl, snapshot],
+    () =>
+      activeMode === 'projects' ? buildProjectGroups(snapshot, activeUrl) : [],
+    [activeMode, activeUrl, snapshot],
   );
 
   const filteredProjectGroups = useMemo(() => {
@@ -1511,6 +1696,8 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
     setSelectedTab('all');
     lastPrimaryNavModeRef.current = 'inbox';
     setCollapsedProjectIds({});
+    setExpandedProjectThreadLimits({});
+    setInboxVisibleLimit(INBOX_VISIBLE_PAGE_SIZE);
     resetInboxScrollState();
     isDraggingOpenRef.current = false;
     setIsDraggingOpen(false);
@@ -1587,14 +1774,27 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
           }
         : null;
 
+  const handlePressThreadCard = useCallback(
+    (thread: InboxThreadItem) => {
+      resetTransientInputs();
+      isDraggingOpenRef.current = false;
+      setIsDraggingOpen(false);
+      onSelectThread(thread);
+    },
+    [onSelectThread, resetTransientInputs],
+  );
+
+  const relativeTimeBucket = useMemo(
+    () => (visible ? Math.floor(Date.now() / 60_000) : 0),
+    // Refresh relative timestamps once when the drawer opens or active snapshot updates
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [visible, snapshot.fetchedAtMs],
+  );
+
   const renderThreadCard = (
     thread: InboxThreadItem,
     variant: 'inbox' | 'project',
   ): React.JSX.Element => {
-    const visuals = getAttentionVisuals(thread.attentionKind);
-    const relativeTime = formatRelativeTime(thread.lastModifiedAtMs);
-    const canMarkRead =
-      thread.attentionKind === 'unread' || thread.attentionKind === 'error';
     const isCurrentThread =
       thread.isActiveThread ||
       (snapshot.activeInstanceUuid === thread.instanceUuid &&
@@ -1602,136 +1802,17 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
         (snapshot.activeCascadeId === thread.cascadeId ||
           snapshot.activeCascadeId === thread.trajectoryId)) ||
       Boolean(activeUrl && activeUrl === thread.targetUrl);
-    const isProjectVariant = variant === 'project';
-    const projectLabel = !isProjectVariant
-      ? resolveThreadProjectName(thread)
-      : null;
-    const showReason =
-      thread.needsAttention ||
-      thread.attentionKind === 'running' ||
-      (isProjectVariant && Boolean(thread.attentionReason));
 
     return (
-      <TouchableOpacity
+      <MemoizedThreadCard
         key={thread.id}
-        style={[
-          isProjectVariant ? styles.projectThreadCard : styles.threadCard,
-          { borderLeftColor: visuals.accentColor },
-          isCurrentThread
-            ? isProjectVariant
-              ? styles.projectThreadCardActive
-              : styles.threadCardActive
-            : null,
-        ]}
-        activeOpacity={0.82}
-        onPress={() => {
-          resetTransientInputs();
-          isDraggingOpenRef.current = false;
-          setIsDraggingOpen(false);
-          onSelectThread(thread);
-        }}
-        accessibilityRole="button"
-        accessibilityLabel={
-          isProjectVariant
-            ? `Open project thread ${thread.title}`
-            : `Open thread ${thread.title}`
-        }
-      >
-        <View style={styles.cardTopRow}>
-          <View style={styles.badgesRow}>
-            <View
-              style={[
-                styles.kindBadge,
-                {
-                  backgroundColor: visuals.bgColor,
-                  borderColor: visuals.borderColor,
-                },
-              ]}
-            >
-              <Text
-                style={[styles.kindBadgeText, { color: visuals.textColor }]}
-              >
-                {visuals.label}
-              </Text>
-            </View>
-
-            {isCurrentThread ? (
-              <View style={styles.currentBadge}>
-                <Text style={styles.currentBadgeText}>OPEN</Text>
-              </View>
-            ) : null}
-          </View>
-
-          {relativeTime ? (
-            <Text style={styles.timestampText}>{relativeTime}</Text>
-          ) : null}
-        </View>
-
-        {projectLabel ? (
-          <View style={styles.cardProjectRow} testID="inbox-card-project-row">
-            <CompactFolderIcon color={colors.textSecondary} />
-            <Text style={styles.cardProjectText} numberOfLines={1}>
-              {projectLabel}
-            </Text>
-          </View>
-        ) : null}
-
-        <Text style={styles.threadTitle} numberOfLines={2}>
-          {thread.title}
-        </Text>
-
-        {showReason ? (
-          <Text
-            style={[
-              styles.reasonText,
-              thread.attentionKind === 'approval'
-                ? styles.reasonTextApproval
-                : thread.attentionKind === 'error'
-                  ? styles.reasonTextError
-                  : thread.attentionKind === 'unread'
-                    ? styles.reasonTextUnread
-                    : thread.attentionKind === 'idle'
-                      ? styles.reasonTextIdle
-                      : null,
-            ]}
-            numberOfLines={2}
-          >
-            {thread.attentionReason}
-          </Text>
-        ) : null}
-
-        {!isProjectVariant || canMarkRead ? (
-          <View
-            style={[
-              styles.cardFooterRow,
-              isProjectVariant ? styles.projectCardFooterRow : null,
-            ]}
-          >
-            {!isProjectVariant ? (
-              <Text style={styles.metaText} numberOfLines={1}>
-                {thread.instanceName}
-              </Text>
-            ) : (
-              <View style={styles.projectFooterSpacer} />
-            )}
-
-            {canMarkRead ? (
-              <TouchableOpacity
-                style={styles.markReadChip}
-                onPress={() => onMarkThreadRead(thread)}
-                accessibilityRole="button"
-                accessibilityLabel={
-                  isProjectVariant
-                    ? `Mark project thread ${thread.title} as read`
-                    : `Mark ${thread.title} as read`
-                }
-              >
-                <Text style={styles.markReadChipText}>Mark read</Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
-        ) : null}
-      </TouchableOpacity>
+        thread={thread}
+        variant={variant}
+        isCurrentThread={isCurrentThread}
+        timeBucket={relativeTimeBucket}
+        onSelect={handlePressThreadCard}
+        onMarkRead={onMarkThreadRead}
+      />
     );
   };
 
@@ -2064,10 +2145,32 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                   onScroll={handleInboxScroll}
                   onContentSizeChange={handleInboxContentSizeChange}
                 >
-                  {filteredThreads.length > 0 ? (
-                    filteredThreads.map((thread) =>
-                      renderThreadCard(thread, 'inbox'),
-                    )
+                  {visibleInboxThreads.length > 0 ? (
+                    <>
+                      {visibleInboxThreads.map((thread) =>
+                        renderThreadCard(thread, 'inbox'),
+                      )}
+                      {hiddenInboxThreadCount > 0 ? (
+                        <TouchableOpacity
+                          style={styles.showMoreBtn}
+                          onPress={() =>
+                            setInboxVisibleLimit(
+                              (prev) => prev + INBOX_VISIBLE_PAGE_SIZE,
+                            )
+                          }
+                          accessibilityRole="button"
+                          accessibilityLabel={`Show more older threads (${hiddenInboxThreadCount} remaining)`}
+                        >
+                          <Text style={styles.showMoreBtnText}>
+                            Show more ({hiddenInboxThreadCount} older{' '}
+                            {hiddenInboxThreadCount === 1
+                              ? 'thread'
+                              : 'threads'}
+                            )
+                          </Text>
+                        </TouchableOpacity>
+                      ) : null}
+                    </>
                   ) : (
                     <View style={styles.emptyState}>
                       {stage !== 'authenticated' ? (
@@ -2737,9 +2840,53 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                           {isExpanded ? (
                             <View style={styles.projectThreadsTray}>
                               {group.threads.length > 0 ? (
-                                group.threads.map((thread) =>
-                                  renderThreadCard(thread, 'project'),
-                                )
+                                (() => {
+                                  const isSearching =
+                                    searchQuery.trim().length > 0;
+                                  const baseLimit =
+                                    expandedProjectThreadLimits[group.id] ??
+                                    PROJECT_THREADS_VISIBLE_PAGE_SIZE;
+                                  const visibleProjectThreads =
+                                    isSearching ||
+                                    group.threads.length <= baseLimit
+                                      ? group.threads
+                                      : group.threads.slice(0, baseLimit);
+                                  const hiddenCount =
+                                    group.threads.length -
+                                    visibleProjectThreads.length;
+                                  return (
+                                    <>
+                                      {visibleProjectThreads.map((thread) =>
+                                        renderThreadCard(thread, 'project'),
+                                      )}
+                                      {hiddenCount > 0 ? (
+                                        <TouchableOpacity
+                                          style={styles.showMoreBtn}
+                                          onPress={() =>
+                                            setExpandedProjectThreadLimits(
+                                              (prev) => ({
+                                                ...prev,
+                                                [group.id]:
+                                                  (prev[group.id] ??
+                                                    PROJECT_THREADS_VISIBLE_PAGE_SIZE) +
+                                                  PROJECT_THREADS_VISIBLE_PAGE_SIZE,
+                                              }),
+                                            )
+                                          }
+                                          accessibilityRole="button"
+                                          accessibilityLabel={`Show more threads in ${group.name} (${hiddenCount} remaining)`}
+                                        >
+                                          <Text style={styles.showMoreBtnText}>
+                                            Show {hiddenCount} older{' '}
+                                            {hiddenCount === 1
+                                              ? 'thread'
+                                              : 'threads'}
+                                          </Text>
+                                        </TouchableOpacity>
+                                      ) : null}
+                                    </>
+                                  );
+                                })()
                               ) : (
                                 <View style={styles.projectEmptyThreadsRow}>
                                   <Text style={styles.projectEmptyThreadsText}>
@@ -5641,5 +5788,21 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     lineHeight: 14,
     textAlign: 'center',
+  },
+  showMoreBtn: {
+    marginTop: 6,
+    marginBottom: 4,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    alignItems: 'center',
+  },
+  showMoreBtnText: {
+    color: colors.primaryText,
+    fontSize: 12,
+    fontWeight: '600',
   },
 });

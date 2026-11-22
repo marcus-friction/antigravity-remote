@@ -5233,4 +5233,306 @@ describe('Session and navigation regressions', () => {
     expect(findOverlay()).toBeUndefined();
     expect(findBtn('Open Antigravity drawer')).toBeDefined();
   });
+
+  it('clears the yellow handle immediately and suppresses redundant notifications after answering a question via AGY_INBOX_USER_INTERACTION', async () => {
+    mockCookieStore.set('https://antigravity.google.com', {
+      SID: { name: 'SID', value: 'answer-session', domain: '.google.com' },
+    });
+    await navigate(
+      'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+      false,
+    );
+    await act(async () => {
+      controls().props.onChangeActionNotificationMode?.('all_attention');
+    });
+
+    const drawer = () => controls();
+
+    // 1. Agent asks a clarifying question while user is in background -> notification alerts & handle is urgent (yellow)
+    await act(async () => {
+      for (const listener of mockAppStateListeners) listener('background');
+    });
+    const syncNotifMock = syncNativeActionNotification as jest.Mock;
+    const clearNotifMock = clearNativeActionNotification as jest.Mock;
+    syncNotifMock.mockClear();
+    clearNotifMock.mockClear();
+
+    const questionSnapshotPayload = {
+      type: 'AGY_INBOX_SNAPSHOT',
+      fetchedAtMs: Date.now(),
+      activeUrl: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+      activeInstanceUuid: 'workstation-q',
+      activeCascadeId: 'chat-question',
+      instances: [
+        {
+          uuid: 'workstation-q',
+          name: 'Dev Workstation',
+          status: 1,
+          trajectories: {
+            'chat-question': {
+              summary: 'Database Migration',
+              status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+              waitingSteps: [
+                {
+                  step: {
+                    askQuestion: {
+                      questions: [{ question: 'Use Postgres or SQLite?' }],
+                    },
+                  },
+                },
+              ],
+              stepCount: 8,
+              lastModifiedTime: '2026-11-22T13:00:00Z',
+            },
+          },
+        },
+      ],
+    };
+
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify(questionSnapshotPayload),
+        },
+      });
+    });
+
+    expect(drawer().props.urgentAttentionCount).toBe(1);
+    expect(syncNotifMock).toHaveBeenCalledTimes(1);
+    expect(syncNotifMock.mock.calls[0][0].shouldAlert).toBe(true);
+
+    // 2. User returns to foreground to answer the question -> notification clears
+    await act(async () => {
+      for (const listener of mockAppStateListeners) listener('active');
+    });
+    expect(clearNotifMock).toHaveBeenCalled();
+
+    // 3. User answers the question -> bridge emits AGY_INBOX_USER_INTERACTION
+    //    Handle immediately clears yellow (urgentAttentionCount -> 0, runningCount -> 1)
+    syncNotifMock.mockClear();
+    clearNotifMock.mockClear();
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify({
+            type: 'AGY_INBOX_USER_INTERACTION',
+            instanceUuid: 'workstation-q',
+            cascadeId: 'chat-question',
+            action: 'interact',
+            interactedAtMs: Date.now(),
+          }),
+        },
+      });
+    });
+
+    expect(drawer().props.urgentAttentionCount).toBe(0);
+    expect(drawer().props.runningCount).toBe(1);
+
+    // 4. Even if the user immediately switches apps AND a stale pre-answer snapshot arrives,
+    //    NO redundant notification is posted for the answered question and handle stays green!
+    await act(async () => {
+      for (const listener of mockAppStateListeners) listener('background');
+    });
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify({
+            ...questionSnapshotPayload,
+            fetchedAtMs: Date.now() + 200,
+          }),
+        },
+      });
+    });
+
+    expect(drawer().props.urgentAttentionCount).toBe(0);
+    expect(drawer().props.runningCount).toBe(1);
+    expect(syncNotifMock).not.toHaveBeenCalled();
+
+    // 5. If the agent asks a genuinely DIFFERENT follow-up question, it immediately alerts!
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify({
+            ...questionSnapshotPayload,
+            fetchedAtMs: Date.now() + 500,
+            instances: [
+              {
+                ...questionSnapshotPayload.instances[0],
+                trajectories: {
+                  'chat-question': {
+                    summary: 'Database Migration',
+                    status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+                    waitingSteps: [
+                      {
+                        step: {
+                          askQuestion: {
+                            questions: [{ question: 'Run migrations now?' }],
+                          },
+                        },
+                      },
+                    ],
+                    stepCount: 10,
+                    lastModifiedTime: '2026-11-22T13:00:05Z',
+                  },
+                },
+              },
+            ],
+          }),
+        },
+      });
+    });
+
+    expect(drawer().props.urgentAttentionCount).toBe(1);
+    expect(syncNotifMock).toHaveBeenCalledTimes(1);
+    expect(syncNotifMock.mock.calls[0][0].shouldAlert).toBe(true);
+    expect(syncNotifMock.mock.calls[0][0].body).toContain(
+      'Run migrations now?',
+    );
+
+    // 6. Answering a bubbled subagent prompt clears the parent thread's yellow handle immediately!
+    syncNotifMock.mockClear();
+    await act(async () => {
+      for (const listener of mockAppStateListeners) listener('active');
+    });
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify({
+            ...questionSnapshotPayload,
+            fetchedAtMs: Date.now() + 800,
+            instances: [
+              {
+                ...questionSnapshotPayload.instances[0],
+                trajectories: {
+                  'chat-question': {
+                    summary: 'Database Migration',
+                    status: 'CASCADE_RUN_STATUS_IDLE',
+                    hasRunningSubagents: true,
+                    stepCount: 11,
+                    lastModifiedTime: '2026-11-22T13:00:10Z',
+                  },
+                  'subagent-db': {
+                    summary: 'DB Helper',
+                    status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+                    waitingSteps: [
+                      { step: { runCommand: { commandLine: 'psql -c "\\dt"' } } },
+                    ],
+                    trajectoryMetadata: {
+                      parentConversationId: 'chat-question',
+                      subagentSpec: { role: 'DB Helper' },
+                    },
+                    stepCount: 2,
+                    lastModifiedTime: '2026-11-22T13:00:11Z',
+                  },
+                },
+              },
+            ],
+          }),
+        },
+      });
+    });
+    expect(drawer().props.urgentAttentionCount).toBe(1);
+
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify({
+            type: 'AGY_INBOX_USER_INTERACTION',
+            instanceUuid: 'workstation-q',
+            cascadeId: 'subagent-db',
+            action: 'interact',
+            interactedAtMs: Date.now(),
+          }),
+        },
+      });
+    });
+    expect(drawer().props.urgentAttentionCount).toBe(0);
+    expect(drawer().props.runningCount).toBe(1);
+
+    // 7. Sending a normal chat message on an idle thread must NOT suppress a brand-new approval arriving 1s later!
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify({
+            ...questionSnapshotPayload,
+            fetchedAtMs: Date.now() + 1200,
+            instances: [
+              {
+                ...questionSnapshotPayload.instances[0],
+                trajectories: {
+                  'chat-question': {
+                    summary: 'Database Migration',
+                    status: 'CASCADE_RUN_STATUS_IDLE',
+                    stepCount: 12,
+                    lastModifiedTime: '2026-11-22T13:00:20Z',
+                    annotations: { lastUserViewTime: '2026-11-22T13:00:21Z' },
+                  },
+                },
+              },
+            ],
+          }),
+        },
+      });
+    });
+    expect(drawer().props.urgentAttentionCount).toBe(0);
+
+    // User sends a regular message while idle
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify({
+            type: 'AGY_INBOX_USER_INTERACTION',
+            instanceUuid: 'workstation-q',
+            cascadeId: 'chat-question',
+            action: 'interact',
+            interactedAtMs: Date.now(),
+          }),
+        },
+      });
+    });
+
+    // User switches away and agent immediately asks for approval -> MUST show urgent & alert!
+    await act(async () => {
+      for (const listener of mockAppStateListeners) listener('background');
+    });
+    syncNotifMock.mockClear();
+    await act(async () => {
+      webView().props.onMessage({
+        nativeEvent: {
+          url: 'https://antigravity.google.com/r/workstation-q?p=c%2Fchat-question',
+          data: JSON.stringify({
+            ...questionSnapshotPayload,
+            fetchedAtMs: Date.now() + 1600,
+            instances: [
+              {
+                ...questionSnapshotPayload.instances[0],
+                trajectories: {
+                  'chat-question': {
+                    summary: 'Database Migration',
+                    status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+                    waitingSteps: [
+                      { step: { runCommand: { commandLine: 'npm run migrate' } } },
+                    ],
+                    stepCount: 13,
+                    lastModifiedTime: '2026-11-22T13:00:25Z',
+                  },
+                },
+              },
+            ],
+          }),
+        },
+      });
+    });
+    expect(drawer().props.urgentAttentionCount).toBe(1);
+    expect(syncNotifMock).toHaveBeenCalledTimes(1);
+    expect(syncNotifMock.mock.calls[0][0].shouldAlert).toBe(true);
+  });
 });

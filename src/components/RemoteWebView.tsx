@@ -86,6 +86,8 @@ import {
 import { buildActionNotificationSyncState } from '../utils/actionNotification';
 import {
   PendingThreadProjectFallback,
+  PendingUserInteractionState,
+  USER_INTERACTION_GRACE_MS,
   applyLocalStateToSnapshot,
   buildInboxSnapshot,
   extractAccountPathPrefix,
@@ -95,6 +97,7 @@ import {
   isTrajectoryMarkedArchivedInMessage,
   parseInboxBridgeMessage,
   reconcileRunningThreadTransitions,
+  reconcileSnapshotReferences,
   resolveActiveRouteFromBridgeMessage,
   resolveActiveThreadProject,
 } from '../utils/inboxParser';
@@ -314,6 +317,8 @@ const CREATE_PROJECT_TIMEOUT_MS = 12_000;
 const HOST_SETTINGS_FALLBACK_MS = 500;
 const INBOX_REFRESH_TIMEOUT_MS = 9_000;
 const MAX_LOCALLY_READ_ENTRIES = 500;
+const ACTION_FINGERPRINT_COOLDOWN_MS = 90_000;
+const MAX_ACTION_FINGERPRINT_ENTRIES = 500;
 
 function recordBoundedLocalRead(
   map: Record<string, number>,
@@ -448,6 +453,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
   const canGoBackRef = useRef<boolean>(false);
   const cookieRecoveryAttemptsRef = useRef<number>(0);
   const isResettingSessionRef = useRef(false);
+  const bridgeReadyOnWebViewRef = useRef(false);
   const currentNavUrlRef = useRef<string>(ANTIGRAVITY_DASHBOARD_URL);
   const stageRef = useRef<AuthFlowStage>('hydrating');
   const baselineAuthSigRef = useRef<string | null>(null);
@@ -475,9 +481,18 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
   );
   const lastActionNotifSigRef = useRef<string>('');
   const previousOpenActionIdsRef = useRef<Set<string>>(new Set());
+  const recentlySeenActionFingerprintsRef = useRef<Map<string, number>>(
+    new Map(),
+  );
   const knownRunningThreadIdsRef = useRef<Set<string>>(new Set());
   const completedUnreadMapRef = useRef<Record<string, number>>({});
   const locallyReadMapRef = useRef<Record<string, number>>({});
+  const pendingUserInteractionMapRef = useRef<
+    Record<string, PendingUserInteractionState>
+  >({});
+  const pendingInteractionExpiryTimerRef = useRef<ReturnType<
+    typeof setTimeout
+  > | null>(null);
   const activeInstanceUuidRef = useRef<string | null>(null);
   const activeCascadeIdRef = useRef<string | null>(null);
   const isOnEmptyScreenRef = useRef<boolean>(false);
@@ -956,6 +971,10 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
       clearTimeout(resumeReadSettleTimerRef.current);
       resumeReadSettleTimerRef.current = null;
     }
+    if (pendingInteractionExpiryTimerRef.current) {
+      clearTimeout(pendingInteractionExpiryTimerRef.current);
+      pendingInteractionExpiryTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
@@ -1001,6 +1020,17 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         overrides?.isTabletLayout ?? isTabletLayoutRef.current;
       const isDrawerBlockingWebView = effectiveDrawerOpen && !effectiveTablet;
 
+      const nowMs = Date.now();
+      const fingerprintMap = recentlySeenActionFingerprintsRef.current;
+      const activeFingerprints = new Set<string>();
+      for (const [fp, seenAt] of fingerprintMap.entries()) {
+        if (nowMs - seenAt <= ACTION_FINGERPRINT_COOLDOWN_MS) {
+          activeFingerprints.add(fp);
+        } else {
+          fingerprintMap.delete(fp);
+        }
+      }
+
       const syncResult = buildActionNotificationSyncState({
         stage: effectiveStage,
         mode: effectiveMode,
@@ -1009,8 +1039,22 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         isDrawerOpen: isDrawerBlockingWebView,
         isDrawerVisible: effectiveDrawerOpen,
         previousOpenThreadIds: previousOpenActionIdsRef.current,
+        recentlySeenActionFingerprints: activeFingerprints,
       });
       previousOpenActionIdsRef.current = syncResult.openThreadIds;
+      for (const fp of syncResult.openActionFingerprints) {
+        fingerprintMap.delete(fp);
+        fingerprintMap.set(fp, nowMs);
+      }
+      if (fingerprintMap.size > MAX_ACTION_FINGERPRINT_ENTRIES) {
+        const excess = fingerprintMap.size - MAX_ACTION_FINGERPRINT_ENTRIES;
+        let removed = 0;
+        for (const key of fingerprintMap.keys()) {
+          fingerprintMap.delete(key);
+          removed += 1;
+          if (removed >= excess) break;
+        }
+      }
 
       if (
         syncResult.signature === lastActionNotifSigRef.current &&
@@ -1065,6 +1109,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
           effectiveForeground,
           completedUnreadMapRef.current,
           effectiveDrawerOpen,
+          pendingUserInteractionMapRef.current,
         );
       } else if (previous.threads.length === 0) {
         next =
@@ -1081,14 +1126,18 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
           activeInstanceUuid: effectiveActiveInstanceUuid,
           activeCascadeId: effectiveActiveCascadeId,
           locallyReadAtByThreadId: locallyReadMapRef.current,
+          pendingUserInteractionByThreadId: pendingUserInteractionMapRef.current,
           isAppForeground: effectiveForeground,
           isDrawerOpen: effectiveDrawerOpen,
         });
       }
 
-      inboxSnapshotRef.current = next;
-      setInboxSnapshot(next);
-      syncActionNotificationFromState(next, {
+      const stabilized = reconcileSnapshotReferences(previous, next);
+      inboxSnapshotRef.current = stabilized;
+      if (stabilized !== previous) {
+        setInboxSnapshot(stabilized);
+      }
+      syncActionNotificationFromState(stabilized, {
         isAppForeground: effectiveForeground,
         isDrawerOpen: rawDrawerOpen,
       });
@@ -1169,12 +1218,16 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
   }, []);
 
   const handleRefreshInbox = useCallback(
-    (forceUsage: boolean = false) => {
+    (forceUsage: boolean = false, lightweight: boolean = false) => {
       if (isResettingSessionRef.current) return;
       setIsInboxRefreshing(true);
       armInboxRefreshTimeout();
-      webViewRef.current?.injectJavaScript(INBOX_BRIDGE_SCRIPT);
-      webViewRef.current?.injectJavaScript(buildInboxRefreshScript(forceUsage));
+      if (!bridgeReadyOnWebViewRef.current) {
+        webViewRef.current?.injectJavaScript(INBOX_BRIDGE_SCRIPT);
+      }
+      webViewRef.current?.injectJavaScript(
+        buildInboxRefreshScript(forceUsage, lightweight),
+      );
     },
     [armInboxRefreshTimeout],
   );
@@ -1208,7 +1261,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         // Drawer (or docked tablet sidebar) is already open; avoid switching
         // away from the user's active tab, just refresh Inbox if requested.
         if (options?.triggerRefresh) {
-          handleRefreshInbox(false);
+          handleRefreshInbox(false, true);
         }
         return false;
       }
@@ -1228,7 +1281,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         recomputeSnapshotWithLocalState({ isDrawerOpen: true });
       }
       if (options?.triggerRefresh) {
-        handleRefreshInbox(false);
+        handleRefreshInbox(false, true);
       }
       return true;
     },
@@ -1372,7 +1425,9 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
               );
             }
             if (stageRef.current === 'authenticated') {
-              webViewRef.current?.injectJavaScript(buildInboxRefreshScript());
+              webViewRef.current?.injectJavaScript(
+                buildInboxRefreshScript(false, true),
+              );
               if (
                 returningFromBackground &&
                 !isDrawerOpenRef.current &&
@@ -1660,16 +1715,19 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
     (reason: 'signout' | 'recovery') => {
       if (isResettingSessionRef.current) return;
       isResettingSessionRef.current = true;
+      bridgeReadyOnWebViewRef.current = false;
       suspendSessionPersistence();
       void configureNativeKeepAlive?.(false, 0, false);
       void clearNativeActionNotification?.();
       lastActionNotifSigRef.current = 'none';
       previousOpenActionIdsRef.current = new Set();
+      recentlySeenActionFingerprintsRef.current = new Map();
       knownRunningThreadIdsRef.current = new Set();
       completedUnreadMapRef.current = {};
       lastSnapshotMessageRef.current = null;
       clearInboxTimers();
       locallyReadMapRef.current = {};
+      pendingUserInteractionMapRef.current = {};
       activeInstanceUuidRef.current = null;
       activeCascadeIdRef.current = null;
       isOnEmptyScreenRef.current = false;
@@ -1929,6 +1987,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
   );
 
   const handleLoadStart = useCallback(() => {
+    bridgeReadyOnWebViewRef.current = false;
     if (Platform.OS === 'android' && !isResettingSessionRef.current) {
       void installNativeDocumentStartScript?.(PROJECT_OVERVIEW_SCROLL_SCRIPT);
     }
@@ -1973,6 +2032,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
     setHasNetworkError(false);
     setPageError(null);
     setCurrentSourceUrl(currentNavUrlRef.current);
+    bridgeReadyOnWebViewRef.current = false;
     setWebViewInstanceKey((prev) => prev + 1);
   }, [setStageSynced]);
 
@@ -1984,6 +2044,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
       setStageSynced('authenticating');
     }
     void syncCookiesToVault();
+    bridgeReadyOnWebViewRef.current = false;
     if (renderProcessDeadRef.current) {
       renderProcessDeadRef.current = false;
       renderRecoveryTimestampsRef.current = [];
@@ -2017,6 +2078,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
       if (mode === 'off') {
         lastActionNotifSigRef.current = 'none';
         previousOpenActionIdsRef.current = new Set();
+        recentlySeenActionFingerprintsRef.current = new Map();
         void clearNativeActionNotification?.();
         return;
       }
@@ -2111,6 +2173,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
       });
       // Explicit native navigation must work even when the source prop already
       // contains this URL and the browser has since navigated somewhere else.
+      bridgeReadyOnWebViewRef.current = false;
       setWebViewInstanceKey((prev) => prev + 1);
       void saveLastActiveUrl(validation.normalizedUrl);
     },
@@ -2167,16 +2230,33 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
       if (preferredMode) {
         setDrawerModeRequestKey((prev) => prev + 1);
       }
+      if (
+        isAppForegroundRef.current &&
+        (!isDrawerOpenRef.current || isTabletLayoutRef.current) &&
+        !resumeReadSettleTimerRef.current
+      ) {
+        const currentSnap = inboxSnapshotRef.current;
+        const activeThread = findMatchingThread(
+          currentSnap.threads,
+          currentSnap.activeInstanceUuid,
+          currentSnap.activeCascadeId,
+        );
+        markThreadReadInWorkstationClock(activeThread, 'none');
+      }
       isDrawerOpenRef.current = true;
       setIsDrawerOpen(true);
       recomputeSnapshotWithLocalState({ isDrawerOpen: true });
       if (stageRef.current === 'authenticated') {
-        handleRefreshInbox(resolvedMode === 'usage');
+        handleRefreshInbox(
+          resolvedMode === 'usage',
+          resolvedMode !== 'usage',
+        );
       }
     },
     [
       handleDismissDrawerGuidance,
       handleRefreshInbox,
+      markThreadReadInWorkstationClock,
       recomputeSnapshotWithLocalState,
     ],
   );
@@ -2474,7 +2554,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
     setIsDrawerOpen(true);
     recomputeSnapshotWithLocalState({ isDrawerOpen: true });
     if (stageRef.current === 'authenticated') {
-      handleRefreshInbox();
+      handleRefreshInbox(false, true);
     }
     onOpenInboxConsumed?.();
   }, [
@@ -2627,6 +2707,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
 
       const message = parseInboxBridgeMessage(event.nativeEvent.data);
       if (!message) return;
+      bridgeReadyOnWebViewRef.current = true;
 
       switch (message.type) {
         case 'AGY_INBOX_SNAPSHOT': {
@@ -2644,6 +2725,8 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
             knownRunningThreadIds: knownRunningThreadIdsRef.current,
             completedUnreadAtByThreadId: completedUnreadMapRef.current,
             locallyReadAtByThreadId: locallyReadMapRef.current,
+            pendingUserInteractionByThreadId:
+              pendingUserInteractionMapRef.current,
             fallbackActiveUrl: currentNavUrlRef.current,
             isAppForeground: isAppForegroundRef.current,
             isDrawerOpen: drawerBlockingNow,
@@ -2725,6 +2808,8 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
                   activeInstanceUuid: built.activeInstanceUuid,
                   activeCascadeId: built.activeCascadeId,
                   locallyReadAtByThreadId: locallyReadMapRef.current,
+                  pendingUserInteractionByThreadId:
+                    pendingUserInteractionMapRef.current,
                   isAppForeground: isAppForegroundRef.current,
                   isDrawerOpen: true,
                 })
@@ -2744,13 +2829,20 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
             );
             markThreadReadInWorkstationClock(activeThread, 'none');
           }
-          inboxSnapshotRef.current = finalBuilt;
+          const prevSnapshot = inboxSnapshotRef.current;
+          const stabilizedBuilt = reconcileSnapshotReferences(
+            prevSnapshot,
+            finalBuilt,
+          );
+          inboxSnapshotRef.current = stabilizedBuilt;
           // Push OS notification immediately from the direct WebView message handler so
           // proactive lock-screen alerts fire without waiting on paused React UI frames.
-          syncActionNotificationFromState(finalBuilt, {
+          syncActionNotificationFromState(stabilizedBuilt, {
             isDrawerOpen: openedEmptyDrawer ? true : isDrawerOpenRef.current,
           });
-          setInboxSnapshot(finalBuilt);
+          if (stabilizedBuilt !== prevSnapshot) {
+            setInboxSnapshot(stabilizedBuilt);
+          }
           break;
         }
 
@@ -2839,10 +2931,84 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         }
 
         case 'AGY_INBOX_REALTIME_HINT': {
-          if (isAppForegroundRef.current) {
+          if (isAppForegroundRef.current && message.reason === 'notification') {
             setIsInboxRefreshing(true);
             armInboxRefreshTimeout();
           }
+          break;
+        }
+
+        case 'AGY_INBOX_USER_INTERACTION': {
+          const targetInstanceUuid =
+            message.instanceUuid ?? activeInstanceUuidRef.current;
+          const rawTargetCascadeId =
+            message.cascadeId ?? activeCascadeIdRef.current;
+          if (!targetInstanceUuid || !rawTargetCascadeId) {
+            break;
+          }
+          // If the user answered a subagent prompt, walk subagentParentByKey up to
+          // the visible top-level parent thread where the approval was bubbled.
+          const currentSnap = inboxSnapshotRef.current;
+          let resolvedCascadeId = rawTargetCascadeId;
+          const subagentParents = currentSnap.subagentParentByKey;
+          if (subagentParents) {
+            const visited = new Set<string>([resolvedCascadeId]);
+            for (let depth = 0; depth < 6; depth++) {
+              const parentId =
+                subagentParents[`${targetInstanceUuid}:${resolvedCascadeId}`];
+              if (!parentId || visited.has(parentId)) {
+                break;
+              }
+              visited.add(parentId);
+              resolvedCascadeId = parentId;
+            }
+          }
+          const matchingThread =
+            findMatchingThread(
+              currentSnap.threads,
+              targetInstanceUuid,
+              resolvedCascadeId,
+            ) ??
+            (resolvedCascadeId !== rawTargetCascadeId
+              ? findMatchingThread(
+                  currentSnap.threads,
+                  targetInstanceUuid,
+                  rawTargetCascadeId,
+                )
+              : undefined);
+          // Only suppress an approval that was actually open at interaction time so
+          // sending a normal chat message never hides a brand-new approval arriving next.
+          if (!matchingThread || matchingThread.attentionKind !== 'approval') {
+            break;
+          }
+          pendingUserInteractionMapRef.current[matchingThread.id] = {
+            interactedAtMs: Date.now(),
+            action: message.action,
+            suppressedReason: matchingThread.attentionReason,
+          };
+          if (pendingInteractionExpiryTimerRef.current) {
+            clearTimeout(pendingInteractionExpiryTimerRef.current);
+          }
+          pendingInteractionExpiryTimerRef.current = setTimeout(() => {
+            pendingInteractionExpiryTimerRef.current = null;
+            const now = Date.now();
+            let removedAny = false;
+            for (const [k, entry] of Object.entries(
+              pendingUserInteractionMapRef.current,
+            )) {
+              if (now - entry.interactedAtMs > USER_INTERACTION_GRACE_MS) {
+                delete pendingUserInteractionMapRef.current[k];
+                removedAny = true;
+              }
+            }
+            if (removedAny && !isResettingSessionRef.current) {
+              recomputeSnapshotWithLocalState();
+            }
+          }, USER_INTERACTION_GRACE_MS + 100);
+          (
+            pendingInteractionExpiryTimerRef.current as { unref?: () => void }
+          )?.unref?.();
+          recomputeSnapshotWithLocalState();
           break;
         }
 

@@ -9,6 +9,7 @@ import {
 } from '../src/services/inboxBridge';
 import { InboxBridgeMessage } from '../src/types/inbox';
 import {
+  buildActionNotificationFingerprint,
   buildActionNotificationSyncState,
   buildThreadNotificationDeepLink,
 } from '../src/utils/actionNotification';
@@ -28,6 +29,7 @@ import {
   parseInboxBridgeMessage,
   parseProtoTimestampMs,
   reconcileRunningThreadTransitions,
+  reconcileSnapshotReferences,
   resolveActiveThreadProject,
 } from '../src/utils/inboxParser';
 
@@ -5685,5 +5687,445 @@ describe('inboxParser', () => {
     });
     expect(blankHost.notification?.title).toBe('1 action open');
     expect(blankHost.notification?.items?.[0].subtitle).toBe('repo-x');
+  });
+
+  it('uses lightweight foreground polls, avoids Jetbox tie-breaker stale waitingSteps, hooks user interactions to supersede stale polls, and deduplicates unchanged snapshots', async () => {
+    const postedToNative: any[] = [];
+    const seenRpcPaths: string[] = [];
+    let jetboxStreamCount = 0;
+    let fakeNow = 1_774_100_000_000;
+    let cascadeWaitingCleared = false;
+    let pollCallback: (() => void) | null = null;
+    const scheduledTimeouts: Array<{ id: number; delay: number; fn: () => void }> = [];
+    const clearedTimeouts = new Set<number>();
+    let nextTimerId = 1;
+    let holdCascadeResolve: ((val: any) => void) | null = null;
+    let holdNextCascade = false;
+
+    const encodeConnectJsonFrame = (flags: number, obj: unknown): Uint8Array => {
+      const jsonBytes = new TextEncoder().encode(JSON.stringify(obj));
+      const frame = new Uint8Array(5 + jsonBytes.length);
+      frame[0] = flags;
+      const len = jsonBytes.length;
+      frame[1] = (len >>> 24) & 255;
+      frame[2] = (len >>> 16) & 255;
+      frame[3] = (len >>> 8) & 255;
+      frame[4] = len & 255;
+      frame.set(jsonBytes, 5);
+      return frame;
+    };
+
+    class MockDate extends Date {
+      constructor(...args: any[]) {
+        if (args.length === 0) super(fakeNow);
+        else {
+          // @ts-expect-error variadic forward
+          super(...args);
+        }
+      }
+      static now() {
+        return fakeNow;
+      }
+    }
+
+    class MockListInstancesRequest {}
+    class MockProxyCommandRequest {
+      targetUuid = '';
+      rpcPath = '';
+      payload: Uint8Array = new Uint8Array(0);
+      setTargetInstanceUuid(uuid: string) {
+        this.targetUuid = uuid;
+      }
+      getTargetInstanceUuid() {
+        return this.targetUuid;
+      }
+      setRpcPath(path: string) {
+        this.rpcPath = path;
+      }
+      getRpcPath() {
+        return this.rpcPath;
+      }
+      setPayload(bytes: Uint8Array) {
+        this.payload = bytes;
+      }
+      getPayload_asU8() {
+        return this.payload;
+      }
+      putHeaders() {}
+    }
+
+    class MockApiServicePromiseClient {
+      listInstances() {
+        return Promise.resolve({
+          getInstancesList: () => [
+            {
+              getUuid: () => 'fast-box',
+              getStatus: () => 1,
+              getMetadata: () => ({
+                getName: () => 'Fast Box',
+                getVersion: () => '2.4.0',
+              }),
+              getStatusLastUpdatedAt: () => ({ getSeconds: () => 1774100000 }),
+            },
+          ],
+        });
+      }
+
+      proxyCommand(req: MockProxyCommandRequest) {
+        seenRpcPaths.push(req.rpcPath);
+        if (req.rpcPath.endsWith('/GetAllCascadeTrajectories')) {
+          const buildRes = () => ({
+            getPayload_asU8: () =>
+              new TextEncoder().encode(
+                JSON.stringify({
+                  trajectorySummaries: {
+                    'chat-q': {
+                      summary: 'Deploy Question',
+                      status: cascadeWaitingCleared
+                        ? 'CASCADE_RUN_STATUS_IDLE'
+                        : 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+                      ...(cascadeWaitingCleared
+                        ? {}
+                        : {
+                            waitingSteps: [
+                              {
+                                step: {
+                                  askQuestion: {
+                                    questions: [{ question: 'Deploy to prod?' }],
+                                  },
+                                },
+                              },
+                            ],
+                          }),
+                      stepCount: 10,
+                      lastModifiedTime: '2026-11-22T12:00:00Z',
+                    },
+                  },
+                }),
+              ),
+          });
+          if (holdNextCascade) {
+            holdNextCascade = false;
+            return new Promise((resolve) => {
+              holdCascadeResolve = () => resolve(buildRes());
+            });
+          }
+          return Promise.resolve(buildRes());
+        }
+        if (req.rpcPath.endsWith('/ListBackgroundTasks')) {
+          return Promise.resolve({
+            getPayload_asU8: () => new TextEncoder().encode(JSON.stringify({ tasks: [] })),
+          });
+        }
+        if (req.rpcPath.endsWith('/ListProjects')) {
+          return Promise.resolve({
+            getPayload_asU8: () =>
+              new TextEncoder().encode(
+                JSON.stringify({
+                  projects: [{ id: 'proj-1', name: 'Core App' }],
+                }),
+              ),
+          });
+        }
+        if (req.rpcPath.endsWith('/GetWorkspaceInfos')) {
+          return Promise.resolve({
+            getPayload_asU8: () =>
+              new TextEncoder().encode(JSON.stringify({ workspaceInfos: [] })),
+          });
+        }
+        return Promise.resolve({
+          getPayload_asU8: () => new TextEncoder().encode('{}'),
+        });
+      }
+
+      streamProxyCommand() {
+        jetboxStreamCount += 1;
+        const handlers: Record<string, Array<(arg?: any) => void>> = {
+          data: [],
+          end: [],
+          error: [],
+        };
+        const stream = {
+          on(event: string, cb: (arg?: any) => void) {
+            if (handlers[event]) handlers[event].push(cb);
+            return stream;
+          },
+          cancel() {},
+        };
+        // Lagging Jetbox summary still has waitingSteps at the SAME timestamp & stepCount
+        const frame = encodeConnectJsonFrame(0, {
+          updates: {
+            'chat-q': {
+              summary: 'Deploy Question',
+              status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+              waitingSteps: [
+                {
+                  step: {
+                    askQuestion: {
+                      questions: [{ question: 'Deploy to prod?' }],
+                    },
+                  },
+                },
+              ],
+              stepCount: 10,
+              lastModifiedTime: '2026-11-22T12:00:00Z',
+              trajectoryMetadata: { projectId: 'proj-1' },
+            },
+            'chat-hist': {
+              summary: 'Older Historical Chat',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 4,
+              lastModifiedTime: '2026-11-21T10:00:00Z',
+              trajectoryMetadata: { projectId: 'proj-1' },
+            },
+          },
+        });
+        const trailer = encodeConnectJsonFrame(2, {});
+        Promise.resolve().then(() => {
+          for (const cb of handlers.data) {
+            cb({ getPayload_asU8: () => frame });
+            cb({ getPayload_asU8: () => trailer });
+          }
+        });
+        return stream;
+      }
+    }
+
+    const sandboxWin: any = {
+      Date: MockDate,
+      location: {
+        hostname: 'antigravity.google.com',
+        origin: 'https://antigravity.google.com',
+        pathname: '/r/fast-box',
+        search: '?p=c%2Fchat-q',
+        href: 'https://antigravity.google.com/r/fast-box?p=c%2Fchat-q',
+      },
+      history: { state: null, replaceState: () => {} },
+      navigator: { onLine: true },
+      document: {
+        cookie: 'SAPISID=test',
+        visibilityState: 'visible',
+        querySelectorAll: () => [],
+      },
+      default_GoogleAntigravity: {
+        K: {
+          devtools_jetski_boq_api_proto: {
+            ApiServicePromiseClient: MockApiServicePromiseClient,
+            ListInstancesRequest: MockListInstancesRequest,
+            ProxyCommandRequest: MockProxyCommandRequest,
+          },
+        },
+        pj: {
+          auth_firstparty: {
+            getAuthHeaderValueForFirstParty: () => 'SAPISIDHASH 1_a',
+          },
+        },
+      },
+      ReactNativeWebView: {
+        postMessage: (raw: string) => postedToNative.push(JSON.parse(raw)),
+      },
+      addEventListener: () => {},
+      TextEncoder,
+      TextDecoder,
+      URL,
+      URLSearchParams,
+      setTimeout: (fn: () => void, delay?: number) => {
+        const id = nextTimerId++;
+        scheduledTimeouts.push({ id, delay: delay ?? 0, fn });
+        return id;
+      },
+      clearTimeout: (id: number) => {
+        clearedTimeouts.add(id);
+      },
+      setInterval: (fn: () => void) => {
+        pollCallback = fn;
+        return 999;
+      },
+      clearInterval: () => {},
+    };
+    sandboxWin.window = sandboxWin;
+
+    const context = vm.createContext(sandboxWin);
+    vm.runInContext(INBOX_BRIDGE_SCRIPT, context);
+
+    // 1. Initial full refresh populates metadata & Jetbox cache, AND when Cascade has
+    //    cleared waitingSteps at the same timestamp/stepCount, Cascade wins over lagging Jetbox!
+    cascadeWaitingCleared = true;
+    await sandboxWin.__agyInboxBridge.refresh(false);
+    expect(jetboxStreamCount).toBe(1);
+    expect(postedToNative).toHaveLength(1);
+    expect(postedToNative[0].instances[0].trajectories['chat-q'].waitingSteps).toBeUndefined();
+    expect(postedToNative[0].instances[0].trajectories['chat-q'].status).toBe(
+      'CASCADE_RUN_STATUS_IDLE',
+    );
+    expect(postedToNative[0].instances[0].trajectories['chat-hist']).toBeDefined();
+
+    // 2. Calling scheduleRefresh(150, true) followed immediately by refresh() cancels the pending timer
+    //    so opening the drawer never triggers two back-to-back refreshes.
+    scheduledTimeouts.length = 0;
+    clearedTimeouts.clear();
+    sandboxWin.__agyInboxBridge.scheduleRefresh(150, true);
+    const pendingTimerId = scheduledTimeouts[0].id;
+    await sandboxWin.__agyInboxBridge.refresh(false, false, { lightweight: true });
+    expect(clearedTimeouts.has(pendingTimerId)).toBe(true);
+
+    // 2b. A pending full scheduleRefresh(150) is never downgraded by a subsequent lightweight
+    //     scheduleRefresh(250, true) or by an immediate lightweight refresh() that absorbs its timer.
+    scheduledTimeouts.length = 0;
+    clearedTimeouts.clear();
+    jetboxStreamCount = 0;
+    sandboxWin.__agyInboxBridge.scheduleRefresh(150);
+    sandboxWin.__agyInboxBridge.scheduleRefresh(250, true);
+    const mergedTimer = scheduledTimeouts[scheduledTimeouts.length - 1];
+    expect(mergedTimer.delay).toBe(250);
+    await sandboxWin.__agyInboxBridge.refresh(false, false, {
+      lightweight: true,
+      skipIfUnchanged: true,
+    });
+    expect(clearedTimeouts.has(mergedTimer.id)).toBe(true);
+    expect(jetboxStreamCount).toBe(1);
+
+    // 3. Periodic 6s foreground poll uses lightweight mode (ZERO Jetbox/Projects/Usage RPCs
+    //    within 60s TTL) and skips posting duplicate snapshots when nothing changed!
+    fakeNow += 6_000;
+    seenRpcPaths.length = 0;
+    postedToNative.length = 0;
+    jetboxStreamCount = 0;
+    expect(pollCallback).not.toBeNull();
+    pollCallback!();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(jetboxStreamCount).toBe(0);
+    expect(seenRpcPaths).toEqual([
+      '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories',
+      '/exa.language_server_pb.LanguageServerService/ListBackgroundTasks',
+    ]);
+    expect(postedToNative).toHaveLength(0);
+
+    // 4. Hooking HandleCascadeUserInteraction supersedes a stale pre-interaction in-flight
+    //    poll, posts AGY_INBOX_USER_INTERACTION immediately, and schedules a 150ms lightweight refresh.
+    cascadeWaitingCleared = false;
+    holdNextCascade = true;
+    const stalePollPromise = sandboxWin.__agyInboxBridge.refresh(false, false, {
+      lightweight: true,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(holdCascadeResolve).not.toBeNull();
+
+    fakeNow += 200;
+    scheduledTimeouts.length = 0;
+    postedToNative.length = 0;
+    const hostClient = new MockApiServicePromiseClient();
+    const interactionReq = new MockProxyCommandRequest();
+    interactionReq.setTargetInstanceUuid('fast-box');
+    interactionReq.setRpcPath(
+      '/exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction',
+    );
+    interactionReq.setPayload(
+      new TextEncoder().encode(JSON.stringify({ cascadeId: 'chat-q' })),
+    );
+    await (hostClient as any).proxyCommand(interactionReq);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(postedToNative).toContainEqual(
+      expect.objectContaining({
+        type: 'AGY_INBOX_USER_INTERACTION',
+        instanceUuid: 'fast-box',
+        cascadeId: 'chat-q',
+        action: 'interact',
+      }),
+    );
+    expect(scheduledTimeouts.some((t) => t.delay === 150)).toBe(true);
+
+    // Resolving the superseded stale poll must NOT post a stale snapshot to native!
+    const countAfterInteraction = postedToNative.length;
+    holdCascadeResolve!(undefined);
+    await stalePollPromise;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(postedToNative).toHaveLength(countAfterInteraction);
+    sandboxWin.__agyInboxBridge.stop();
+  });
+
+  it('preserves snapshot and unchanged thread references via reconcileSnapshotReferences and deduplicates stale action fingerprints', () => {
+    const rawMsg = parseInboxBridgeMessage(
+      JSON.stringify({
+        type: 'AGY_INBOX_SNAPSHOT',
+        fetchedAtMs: 1_774_100_000_000,
+        activeUrl: 'https://antigravity.google.com/r/box-1?p=c%2Ft1',
+        instances: [
+          {
+            uuid: 'box-1',
+            name: 'Box 1',
+            status: 1,
+            trajectories: {
+              t1: {
+                summary: 'Question thread',
+                status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+                waitingSteps: [
+                  { step: { askQuestion: { questions: [{ question: 'Proceed?' }] } } },
+                ],
+                stepCount: 5,
+                lastModifiedTime: '2026-11-22T10:00:00Z',
+              },
+              t2: {
+                summary: 'Idle thread',
+                status: 'CASCADE_RUN_STATUS_IDLE',
+                stepCount: 3,
+                lastModifiedTime: '2026-11-22T09:00:00Z',
+              },
+            },
+          },
+        ],
+      }),
+    );
+    expect(rawMsg?.type).toBe('AGY_INBOX_SNAPSHOT');
+    if (rawMsg?.type !== 'AGY_INBOX_SNAPSHOT') return;
+
+    const snap1 = buildInboxSnapshot(rawMsg);
+    const snap2 = buildInboxSnapshot({
+      ...rawMsg,
+      fetchedAtMs: 1_774_100_006_000,
+    });
+    // Identical data with only a newer fetchedAtMs returns the exact same snapshot reference
+    expect(reconcileSnapshotReferences(snap1, snap2)).toBe(snap1);
+
+    // Changing only t1 preserves t2's exact object reference
+    const snap3 = buildInboxSnapshot({
+      ...rawMsg,
+      fetchedAtMs: 1_774_100_012_000,
+      instances: [
+        {
+          ...rawMsg.instances[0],
+          trajectories: {
+            ...(rawMsg.instances[0].trajectories as any),
+            t1: {
+              summary: 'Question thread',
+              status: 'CASCADE_RUN_STATUS_RUNNING',
+              stepCount: 6,
+              lastModifiedTime: '2026-11-22T10:00:05Z',
+            },
+          },
+        },
+      ],
+    });
+    const reconciled = reconcileSnapshotReferences(snap1, snap3);
+    expect(reconciled).not.toBe(snap1);
+    expect(reconciled.threads.find((t) => t.cascadeId === 't2')).toBe(
+      snap1.threads.find((t) => t.cascadeId === 't2'),
+    );
+
+    // Same action fingerprint never re-alerts even if previousOpenThreadIds was emptied by a flicker
+    const approvalThread = snap1.threads.find((t) => t.cascadeId === 't1')!;
+    const fp = buildActionNotificationFingerprint(approvalThread);
+    const reappeared = buildActionNotificationSyncState({
+      stage: 'authenticated',
+      mode: 'approvals',
+      threads: snap1.threads,
+      isAppForeground: false,
+      isDrawerOpen: false,
+      previousOpenThreadIds: new Set(),
+      recentlySeenActionFingerprints: new Set([fp]),
+    });
+    expect(reappeared.notification?.shouldAlert).toBe(false);
   });
 });

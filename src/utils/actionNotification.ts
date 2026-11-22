@@ -17,6 +17,22 @@ export interface ActionNotificationSyncResult {
   notification: NativeActionNotificationPayload | null;
   /** Open action thread IDs (`<instanceUuid>:<cascadeId>`) for new-arrival alerting. */
   openThreadIds: Set<string>;
+  /** Fingerprints of currently matching action prompts so stale flickers never re-alert. */
+  openActionFingerprints: Set<string>;
+}
+
+/**
+ * Builds a deterministic fingerprint for a thread's current action-required state
+ * so answering a prompt or a brief stale-snapshot flicker never fires a duplicate alert
+ * for the exact same prompt, while a genuinely new prompt/step still alerts immediately.
+ */
+export function buildActionNotificationFingerprint(
+  thread: Pick<
+    InboxThreadItem,
+    'id' | 'attentionKind' | 'attentionReason' | 'stepCount' | 'lastModifiedAtMs'
+  >,
+): string {
+  return `${thread.id}|${thread.attentionKind}|${thread.attentionReason}|${thread.stepCount}|${thread.lastModifiedAtMs}`;
 }
 
 /**
@@ -127,6 +143,8 @@ export function buildActionNotificationSyncState(params: {
   /** True when the navigation drawer (including a docked tablet sidebar) is visible on screen. Defaults to `isDrawerOpen`. */
   isDrawerVisible?: boolean;
   previousOpenThreadIds: ReadonlySet<string>;
+  /** Optional recently seen/alerted action fingerprints so stale prompt flickers never re-alert. */
+  recentlySeenActionFingerprints?: ReadonlySet<string>;
 }): ActionNotificationSyncResult {
   const {
     stage,
@@ -136,6 +154,7 @@ export function buildActionNotificationSyncState(params: {
     isDrawerOpen,
     isDrawerVisible,
     previousOpenThreadIds,
+    recentlySeenActionFingerprints,
   } = params;
 
   if (stage !== 'authenticated' || mode === 'off') {
@@ -143,6 +162,7 @@ export function buildActionNotificationSyncState(params: {
       signature: 'none',
       notification: null,
       openThreadIds: new Set(),
+      openActionFingerprints: new Set(),
     };
   }
 
@@ -151,10 +171,13 @@ export function buildActionNotificationSyncState(params: {
       ? thread.attentionKind === 'approval'
       : thread.needsAttention,
   );
-  // Track all matching thread IDs (including any thread currently visible on
-  // screen) so switching apps while viewing an already-open prompt updates the
-  // tray count silently instead of chiming as a newly arrived action.
+  // Track all matching thread IDs and action fingerprints (including any thread
+  // currently visible on screen) so switching apps while viewing an already-open
+  // prompt updates the tray count silently instead of chiming as a newly arrived action.
   const openThreadIds = new Set(matchingThreads.map((t) => t.id));
+  const openActionFingerprints = new Set(
+    matchingThreads.map((t) => buildActionNotificationFingerprint(t)),
+  );
 
   const openThreads = matchingThreads.filter((thread) => {
     // Suppress the thread currently visible in the foreground WebView; while
@@ -169,11 +192,19 @@ export function buildActionNotificationSyncState(params: {
       signature: 'none',
       notification: null,
       openThreadIds,
+      openActionFingerprints,
     };
   }
 
   const count = openThreads.length;
-  const hasNewThread = openThreads.some((t) => !previousOpenThreadIds.has(t.id));
+  const hasNewThread = openThreads.some(
+    (t) =>
+      !previousOpenThreadIds.has(t.id) &&
+      !(
+        recentlySeenActionFingerprints &&
+        recentlySeenActionFingerprints.has(buildActionNotificationFingerprint(t))
+      ),
+  );
   const effectiveDrawerVisible = isDrawerVisible ?? isDrawerOpen;
   const shouldAlert = hasNewThread && !(isAppForeground && effectiveDrawerVisible);
   const items = openThreads.slice(0, MAX_NOTIFICATION_CARDS).map(buildThreadCardItem);
@@ -208,6 +239,7 @@ export function buildActionNotificationSyncState(params: {
         items,
       },
       openThreadIds,
+      openActionFingerprints,
     };
   }
 
@@ -234,5 +266,6 @@ export function buildActionNotificationSyncState(params: {
       items,
     },
     openThreadIds,
+    openActionFingerprints,
   };
 }

@@ -542,18 +542,31 @@ class RemoteSessionModule : Module() {
   private fun ensureActionNotificationChannel(context: Context) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-    if (manager.getNotificationChannel(ACTION_CHANNEL_ID) != null) return
-
-    val channel = NotificationChannel(
-      ACTION_CHANNEL_ID,
-      "Action Required",
-      NotificationManager.IMPORTANCE_HIGH
-    ).apply {
-      description = "Alerts when an Antigravity agent requires an answer or approval."
-      enableVibration(false)
-      setShowBadge(true)
+    if (manager.getNotificationChannel(ACTION_CHANNEL_ID) == null) {
+      val channel = NotificationChannel(
+        ACTION_CHANNEL_ID,
+        "Action Required",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        description = "Alerts when an Antigravity agent requires an answer or approval."
+        enableVibration(false)
+        setShowBadge(true)
+      }
+      manager.createNotificationChannel(channel)
     }
-    manager.createNotificationChannel(channel)
+    if (manager.getNotificationChannel(ACTION_SILENT_CHANNEL_ID) == null) {
+      val silentChannel = NotificationChannel(
+        ACTION_SILENT_CHANNEL_ID,
+        "Action Status Updates",
+        NotificationManager.IMPORTANCE_LOW
+      ).apply {
+        description = "Silent tray updates for already-seen Antigravity actions."
+        enableVibration(false)
+        setSound(null, null)
+        setShowBadge(true)
+      }
+      manager.createNotificationChannel(silentChannel)
+    }
   }
 
   private fun parseActionCardItems(itemsJson: String): List<ActionCardItem> {
@@ -812,13 +825,41 @@ class RemoteSessionModule : Module() {
     }
     ensureActionNotificationChannel(context)
 
-    val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      Notification.Builder(context, ACTION_CHANNEL_ID)
+    val effectiveChannelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val primaryChannel = manager.getNotificationChannel(ACTION_CHANNEL_ID)
+      if (primaryChannel != null && primaryChannel.importance == NotificationManager.IMPORTANCE_NONE) {
+        return
+      }
+      if (shouldAlert) {
+        ACTION_CHANNEL_ID
+      } else {
+        val activeOnPrimary = runCatching {
+          manager.activeNotifications.any { sbn ->
+            sbn.id == ACTION_NOTIFICATION_ID &&
+              sbn.notification.channelId == ACTION_CHANNEL_ID
+          }
+        }.getOrDefault(false)
+        // Keep an already-active alert notification on the primary channel (silent via
+        // setOnlyAlertOnce) so it isn't demoted into Android's collapsed Silent section;
+        // use the low-importance silent channel only when re-posting after cancellation.
+        if (activeOnPrimary) ACTION_CHANNEL_ID else ACTION_SILENT_CHANNEL_ID
+      }
     } else {
+      ACTION_CHANNEL_ID
+    }
+    val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      Notification.Builder(context, effectiveChannelId)
+    } else if (shouldAlert) {
       @Suppress("DEPRECATION")
       Notification.Builder(context)
         .setPriority(Notification.PRIORITY_HIGH)
         .setDefaults(Notification.DEFAULT_SOUND or Notification.DEFAULT_LIGHTS)
+    } else {
+      @Suppress("DEPRECATION")
+      Notification.Builder(context)
+        .setPriority(Notification.PRIORITY_LOW)
+        .setDefaults(0)
+        .setSound(null)
     }
 
     val contentPendingIntent = createDeepLinkPendingIntent(
@@ -852,7 +893,7 @@ class RemoteSessionModule : Module() {
       // Non-sensitive lock-screen summary shown when the user hides sensitive
       // notification details on a locked screen (never includes titles/hosts/commands).
       val publicBuilder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        Notification.Builder(context, ACTION_CHANNEL_ID)
+        Notification.Builder(context, effectiveChannelId)
       } else {
         @Suppress("DEPRECATION")
         Notification.Builder(context)
@@ -1071,6 +1112,7 @@ class RemoteSessionModule : Module() {
 
   companion object {
     private const val ACTION_CHANNEL_ID = "agy_remote_action_required"
+    private const val ACTION_SILENT_CHANNEL_ID = "agy_remote_action_silent"
     private const val ACTION_NOTIFICATION_ID = 4202
     private const val ACTION_NOTIFICATION_CARD_BASE_ID = 4210
     private const val MAX_PARSED_NOTIFICATION_CARDS = 4

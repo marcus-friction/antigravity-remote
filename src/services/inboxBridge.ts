@@ -29,7 +29,7 @@ export const INBOX_BRIDGE_SCRIPT = `
       if (typeof window.__agyInboxBridge.syncActiveThreadContext === 'function') {
         window.__agyInboxBridge.syncActiveThreadContext();
       }
-      window.__agyInboxBridge.scheduleRefresh(150);
+      window.__agyInboxBridge.scheduleRefresh(150, true);
       return true;
     }
 
@@ -58,14 +58,15 @@ export const INBOX_BRIDGE_SCRIPT = `
     var DEFAULT_LS_METADATA_BODY = JSON.stringify({
       metadata: DEFAULT_LS_METADATA_OBJ
     });
-    var POLL_INTERVAL_MS = 20000;
-    var BACKGROUND_TICK_MIN_GAP_MS = 12000;
+    var POLL_INTERVAL_MS = 6000;
+    var METADATA_SYNC_INTERVAL_MS = 60000;
+    var BACKGROUND_TICK_MIN_GAP_MS = 6000;
     var STALE_INFLIGHT_REFRESH_MS = 15000;
     var CAPTURED_AUTH_REFRESH_MS = 60000;
     var USAGE_POLL_MIN_INTERVAL_MS = 45000;
     var INSTANCE_RPC_TIMEOUT_MS = 8000;
-    var JETBOX_SUMMARIES_TIMEOUT_MS = 5500;
-    var JETBOX_SUMMARIES_SETTLE_MS = 220;
+    var JETBOX_SUMMARIES_TIMEOUT_MS = 4500;
+    var JETBOX_SUMMARIES_SETTLE_MS = 160;
     var JETBOX_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
     var READ_PROJECTS_BATCH_SIZE = 64;
     var BACKGROUND_TASKS_RPC_TIMEOUT_MS = 3500;
@@ -91,13 +92,16 @@ export const INBOX_BRIDGE_SCRIPT = `
     var lastProjectsCache = Object.create(null);
     var lastWorkspaceInfosCache = Object.create(null);
     var lastHomeDirCache = Object.create(null);
+    var lastMetadataFetchedAtMs = Object.create(null);
     var lastInstancesPayloadCache = [];
+    var lastPostedAutoSnapshotBodyJson = null;
     var lastUsageCache = null;
     var lastUsageFetchedAtMs = 0;
     var inFlightUsagePromise = null;
     var pendingFollowUpRefresh = false;
     var pendingForcedUsageRefresh = false;
     var pendingBackgroundFollowUp = false;
+    var pendingLightweightFollowUp = false;
     var cloudTrajectoriesCache = null;
     var activeIframeCascadeId = null;
     var activeIframeInstanceUuid = null;
@@ -110,6 +114,7 @@ export const INBOX_BRIDGE_SCRIPT = `
     var FAST_NAV_CONFIRM_MS = 380;
     var START_NAV_CONFIRM_MS = 1200;
     var refreshTimer = null;
+    var scheduledRefreshRequiresFull = false;
     var inFlightRefresh = null;
     var inFlightRefreshStartedAtMs = 0;
     var activeRefreshToken = 0;
@@ -439,6 +444,33 @@ export const INBOX_BRIDGE_SCRIPT = `
       }
     }
 
+    function extractCascadeIdFromProxyRequest(reqArg) {
+      if (!reqArg || typeof reqArg !== 'object') return null;
+      try {
+        var bytes = extractRawPayloadBytes(reqArg);
+        if (bytes && bytes.length > 0 && bytes.length <= 131072 && typeof TextDecoder === 'function') {
+          var text = new TextDecoder('utf-8').decode(bytes).trim();
+          if (text && text.charAt(0) === '{') {
+            var parsed = JSON.parse(text);
+            if (parsed && typeof parsed === 'object') {
+              var direct =
+                parsed.cascadeId ||
+                parsed.cascade_id ||
+                parsed.trajectoryId ||
+                parsed.trajectory_id ||
+                (Array.isArray(parsed.cascadeIds) && parsed.cascadeIds[0]) ||
+                (Array.isArray(parsed.cascade_ids) && parsed.cascade_ids[0]) ||
+                null;
+              if (typeof direct === 'string' && SAFE_ID_RE.test(direct)) {
+                return direct;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+      return null;
+    }
+
     function installHooks() {
       var proto = discoverHostNamespaces();
       if (!proto || !proto.ApiServicePromiseClient) {
@@ -484,6 +516,7 @@ export const INBOX_BRIDGE_SCRIPT = `
                   } catch (_) {}
                 }
               }
+              var interactionStartedAtMs = Date.now();
               var result = orig.apply(this, arguments);
               if (
                 !isBridgeCall &&
@@ -498,15 +531,97 @@ export const INBOX_BRIDGE_SCRIPT = `
                     reqArg && typeof reqArg.getRpcPath === 'function'
                       ? String(reqArg.getRpcPath() || '')
                       : '';
-                  if (
-                    rpcPath.indexOf('UpdateConversationAnnotations') !== -1 ||
-                    rpcPath.indexOf('DeleteCascadeTrajectory') !== -1
-                  ) {
+                  var isUserInteractionRpc =
+                    rpcPath.indexOf('HandleCascadeUserInteraction') !== -1 ||
+                    rpcPath.indexOf('SendUserCascadeMessage') !== -1 ||
+                    rpcPath.indexOf('CancelCascadeInvocation') !== -1 ||
+                    rpcPath.indexOf('CancelCascadeSteps') !== -1 ||
+                    rpcPath.indexOf('ResumeCascade') !== -1 ||
+                    rpcPath.indexOf('ProceedArtifact') !== -1 ||
+                    rpcPath.indexOf('RevertToCascadeStep') !== -1;
+                  var isCancelRpc =
+                    rpcPath.indexOf('CancelCascadeInvocation') !== -1 ||
+                    rpcPath.indexOf('CancelCascadeSteps') !== -1;
+                  var isStructuralMutationRpc =
+                    rpcPath.indexOf('DeleteCascadeTrajectory') !== -1 ||
+                    rpcPath.indexOf('CreateProject') !== -1 ||
+                    rpcPath.indexOf('DeleteProject') !== -1 ||
+                    rpcPath.indexOf('UpdateProject') !== -1 ||
+                    rpcPath.indexOf('StartCascade') !== -1;
+                  var isAnnotationMutationRpc =
+                    rpcPath.indexOf('UpdateConversationAnnotations') !== -1;
+
+                  if (isUserInteractionRpc) {
+                    var reqTargetUuid =
+                      reqArg && typeof reqArg.getTargetInstanceUuid === 'function'
+                        ? String(reqArg.getTargetInstanceUuid() || '')
+                        : '';
+                    var reqCascadeId = extractCascadeIdFromProxyRequest(reqArg);
+                    result.then(
+                      function(res) {
+                        if (isStopped) return;
+                        try {
+                          var resText = decodeResponseBytes(res).trim();
+                          if (resText && resText.charAt(0) === '{') {
+                            var parsedRes = JSON.parse(resText);
+                            if (hasConnectRpcError(parsedRes)) {
+                              return;
+                            }
+                          }
+                        } catch (_) {}
+                        var route = parseRouteFromLocation();
+                        var resolvedUuid =
+                          (reqTargetUuid && SAFE_ID_RE.test(reqTargetUuid)
+                            ? reqTargetUuid
+                            : null) || route.instanceUuid;
+                        var resolvedCascadeId = reqCascadeId || route.cascadeId;
+                        // Supersede any in-flight poll that began BEFORE the user answered
+                        // so a slow pre-answer response cannot overwrite fresh post-answer state.
+                        if (
+                          inFlightRefresh &&
+                          inFlightRefreshStartedAtMs > 0 &&
+                          inFlightRefreshStartedAtMs < interactionStartedAtMs
+                        ) {
+                          activeRefreshToken += 1;
+                          cancelActiveJetboxStreams();
+                          inFlightRefresh = null;
+                          inFlightRefreshStartedAtMs = 0;
+                          pendingFollowUpRefresh = false;
+                          pendingForcedUsageRefresh = false;
+                          pendingBackgroundFollowUp = false;
+                          pendingLightweightFollowUp = false;
+                        }
+                        lastPostedAutoSnapshotBodyJson = null;
+                        if (resolvedUuid && resolvedCascadeId) {
+                          postToNative({
+                            type: 'AGY_INBOX_USER_INTERACTION',
+                            instanceUuid: resolvedUuid,
+                            cascadeId: resolvedCascadeId,
+                            action: isCancelRpc ? 'cancel' : 'interact',
+                            interactedAtMs: Date.now()
+                          });
+                        }
+                        scheduleRefresh(150, true);
+                      },
+                      function() {}
+                    );
+                  } else if (isAnnotationMutationRpc || isStructuralMutationRpc) {
+                    var mutTargetUuid =
+                      reqArg && typeof reqArg.getTargetInstanceUuid === 'function'
+                        ? String(reqArg.getTargetInstanceUuid() || '')
+                        : '';
                     result.then(
                       function() {
-                        if (!isStopped) {
-                          scheduleRefresh(350);
+                        if (isStopped) return;
+                        if (isStructuralMutationRpc) {
+                          if (mutTargetUuid) {
+                            delete lastMetadataFetchedAtMs[mutTargetUuid];
+                          } else {
+                            lastMetadataFetchedAtMs = Object.create(null);
+                          }
                         }
+                        lastPostedAutoSnapshotBodyJson = null;
+                        scheduleRefresh(350, isAnnotationMutationRpc);
                       },
                       function() {}
                     );
@@ -1052,8 +1167,9 @@ export const INBOX_BRIDGE_SCRIPT = `
 
       // Cached Jetbox entries must never override fresh live Cascade summaries.
       // Between two live sources, freshness (timestamp -> stepCount) decides first,
-      // with liveness used only as a tie-breaker so a stale live snapshot never masks
-      // a newer IDLE/finished state.
+      // and on ties live GetAllCascadeTrajectories is authoritative so a lagging
+      // Jetbox snapshot with stale waitingSteps/status never overrides a cleared
+      // Cascade state.
       var preferCascade;
       if (!isJetboxFresh) {
         preferCascade = true;
@@ -1061,8 +1177,6 @@ export const INBOX_BRIDGE_SCRIPT = `
         preferCascade = cascadeTs > jetboxTs;
       } else if (cascadeSteps !== jetboxSteps) {
         preferCascade = cascadeSteps > jetboxSteps;
-      } else if (cascadeLive !== jetboxLive) {
-        preferCascade = cascadeLive;
       } else {
         preferCascade = true;
       }
@@ -1194,7 +1308,7 @@ export const INBOX_BRIDGE_SCRIPT = `
           k === 'has_active_children' ||
           k === 'backgroundTaskCount' ||
           k === 'background_task_count' ||
-          k === 'status'
+          (k === 'status' && isSummaryLiveActive({ status: raw[k] }))
         ) {
           continue;
         }
@@ -1396,7 +1510,7 @@ export const INBOX_BRIDGE_SCRIPT = `
     function compactTrajectorySummaries(rawMap) {
       if (!rawMap || typeof rawMap !== 'object') return rawMap;
       var out = Object.create(null);
-      var keys = Object.keys(rawMap);
+      var keys = Object.keys(rawMap).sort();
       for (var i = 0; i < keys.length; i++) {
         var key = keys[i];
         if (SAFE_ID_RE.test(key) && rawMap[key] && typeof rawMap[key] === 'object') {
@@ -1455,18 +1569,19 @@ export const INBOX_BRIDGE_SCRIPT = `
 
     function fetchJetboxSummariesStream(ctx, uuid, backend, version) {
       if (!ctx || !ctx.client || typeof ctx.client.streamProxyCommand !== 'function') {
-        return Promise.resolve({ ok: false, summaries: null });
+        return Promise.resolve({ ok: false, complete: false, summaries: null });
       }
       var backendKey = backend ? String(backend) : 'local';
       var cacheKey = uuid + ':' + backendKey;
       var versionTag = version || '*';
       if (unsupportedJetboxSummariesCache[cacheKey] === versionTag) {
-        return Promise.resolve({ ok: false, summaries: null });
+        return Promise.resolve({ ok: false, complete: false, summaries: null });
       }
       return new Promise(function(resolve) {
         var settled = false;
         var stream = null;
-        var rawBuffer = new Uint8Array(0);
+        var rawChunks = [];
+        var rawBufferedBytes = 0;
         var collected = Object.create(null);
         var receivedValidFrame = false;
         var settleTimer = null;
@@ -1494,7 +1609,7 @@ export const INBOX_BRIDGE_SCRIPT = `
           }
         }
 
-        function finish(ok) {
+        function finish(ok, isComplete) {
           if (settled) return;
           settled = true;
           clearSettleTimerAndDeadline();
@@ -1509,7 +1624,9 @@ export const INBOX_BRIDGE_SCRIPT = `
           removeCancelHandle();
           var activeStream = stream;
           stream = null;
-          rawBuffer = new Uint8Array(0);
+          var hadIncompleteBytes = rawBufferedBytes > 0;
+          rawChunks = [];
+          rawBufferedBytes = 0;
           if (activeStream && typeof activeStream.cancel === 'function') {
             try {
               activeStream.cancel();
@@ -1517,12 +1634,13 @@ export const INBOX_BRIDGE_SCRIPT = `
           }
           resolve({
             ok: ok,
+            complete: Boolean(ok && isComplete && !hadIncompleteBytes),
             summaries: ok ? collected : null
           });
         }
 
         function abortStream() {
-          finish(false);
+          finish(false, false);
         }
 
         activeJetboxCancels.push(abortStream);
@@ -1532,7 +1650,7 @@ export const INBOX_BRIDGE_SCRIPT = `
           settleDeadlineEntry = {
             deadlineMs: Date.now() + JETBOX_SUMMARIES_SETTLE_MS,
             fire: function() {
-              finish(receivedValidFrame);
+              finish(receivedValidFrame, true);
             }
           };
           pendingRpcDeadlines.push(settleDeadlineEntry);
@@ -1542,14 +1660,14 @@ export const INBOX_BRIDGE_SCRIPT = `
               removePendingRpcDeadline(settleDeadlineEntry);
               settleDeadlineEntry = null;
             }
-            finish(receivedValidFrame);
+            finish(receivedValidFrame, true);
           }, JETBOX_SUMMARIES_SETTLE_MS));
         }
 
         hardDeadlineEntry = {
           deadlineMs: Date.now() + JETBOX_SUMMARIES_TIMEOUT_MS,
           fire: function() {
-            finish(receivedValidFrame);
+            finish(receivedValidFrame, false);
           }
         };
         pendingRpcDeadlines.push(hardDeadlineEntry);
@@ -1559,7 +1677,7 @@ export const INBOX_BRIDGE_SCRIPT = `
             removePendingRpcDeadline(hardDeadlineEntry);
             hardDeadlineEntry = null;
           }
-          finish(receivedValidFrame);
+          finish(receivedValidFrame, false);
         }, JETBOX_SUMMARIES_TIMEOUT_MS));
 
         try {
@@ -1584,7 +1702,7 @@ export const INBOX_BRIDGE_SCRIPT = `
             return ctx.client.streamProxyCommand(req, ctx.metadata);
           });
           if (!stream || typeof stream.on !== 'function') {
-            finish(false);
+            finish(false, false);
             return;
           }
           stream.on('data', function(res) {
@@ -1592,18 +1710,52 @@ export const INBOX_BRIDGE_SCRIPT = `
             try {
               var chunk = extractRawPayloadBytes(res);
               if (!chunk || chunk.length === 0) return;
-              if (rawBuffer.length + chunk.length > JETBOX_MAX_BUFFER_BYTES) {
-                finish(false);
+              if (rawBufferedBytes + chunk.length > JETBOX_MAX_BUFFER_BYTES) {
+                finish(false, false);
                 return;
               }
               if (receivedValidFrame) {
                 armSettleTimer();
               }
-              rawBuffer = concatBytes(rawBuffer, chunk);
-              var decoded = decodeConnectJsonFrames(rawBuffer);
-              rawBuffer = decoded.remaining;
+              rawChunks.push(chunk);
+              rawBufferedBytes += chunk.length;
+              // Fast path: avoid O(N^2) buffer copying while a large multi-chunk Connect
+              // frame is still arriving.
+              if (rawBufferedBytes >= 5 && rawChunks[0][0] !== 123) {
+                var head = rawChunks[0];
+                var firstLen =
+                  head.length >= 5
+                    ? ((head[1] << 24) >>> 0) + (head[2] << 16) + (head[3] << 8) + head[4]
+                    : 0;
+                if (head.length >= 5 && firstLen > JETBOX_MAX_BUFFER_BYTES) {
+                  finish(false, false);
+                  return;
+                }
+                if (head.length >= 5 && 5 + firstLen > rawBufferedBytes) {
+                  return;
+                }
+              }
+              var combinedBuf;
+              if (rawChunks.length === 1) {
+                combinedBuf = rawChunks[0];
+              } else {
+                combinedBuf = new Uint8Array(rawBufferedBytes);
+                var writeOffset = 0;
+                for (var cIdx = 0; cIdx < rawChunks.length; cIdx++) {
+                  combinedBuf.set(rawChunks[cIdx], writeOffset);
+                  writeOffset += rawChunks[cIdx].length;
+                }
+              }
+              var decoded = decodeConnectJsonFrames(combinedBuf);
+              if (decoded.remaining && decoded.remaining.length > 0) {
+                rawChunks = [decoded.remaining];
+                rawBufferedBytes = decoded.remaining.length;
+              } else {
+                rawChunks = [];
+                rawBufferedBytes = 0;
+              }
               if (decoded.overflow) {
-                finish(false);
+                finish(false, false);
                 return;
               }
               for (var i = 0; i < decoded.frames.length; i++) {
@@ -1624,7 +1776,7 @@ export const INBOX_BRIDGE_SCRIPT = `
                   ) {
                     unsupportedJetboxSummariesCache[cacheKey] = versionTag;
                   }
-                  finish(endErr ? false : receivedValidFrame);
+                  finish(endErr ? false : receivedValidFrame, !endErr);
                   return;
                 }
                 if (payload && typeof payload === 'object') {
@@ -1635,7 +1787,7 @@ export const INBOX_BRIDGE_SCRIPT = `
                     ) {
                       unsupportedJetboxSummariesCache[cacheKey] = versionTag;
                     }
-                    finish(false);
+                    finish(false, false);
                     return;
                   }
                   receivedValidFrame = true;
@@ -1661,11 +1813,11 @@ export const INBOX_BRIDGE_SCRIPT = `
                 }
               }
             } catch (_) {
-              finish(false);
+              finish(false, false);
             }
           });
           stream.on('end', function() {
-            finish(receivedValidFrame);
+            finish(receivedValidFrame, true);
           });
           stream.on('error', function(err) {
             if (
@@ -1676,10 +1828,10 @@ export const INBOX_BRIDGE_SCRIPT = `
             ) {
               unsupportedJetboxSummariesCache[cacheKey] = versionTag;
             }
-            finish(false);
+            finish(false, false);
           });
         } catch (_) {
-          finish(false);
+          finish(false, false);
         }
       });
     }
@@ -2215,6 +2367,7 @@ export const INBOX_BRIDGE_SCRIPT = `
       delete lastProjectsCache[uuid];
       delete lastWorkspaceInfosCache[uuid];
       delete lastHomeDirCache[uuid];
+      delete lastMetadataFetchedAtMs[uuid];
     }
 
     function pruneStaleInstanceCaches(activeUuids) {
@@ -2224,7 +2377,8 @@ export const INBOX_BRIDGE_SCRIPT = `
         unsupportedBackgroundTasksCache,
         lastProjectsCache,
         lastWorkspaceInfosCache,
-        lastHomeDirCache
+        lastHomeDirCache,
+        lastMetadataFetchedAtMs
       ];
       for (var c = 0; c < caches.length; c++) {
         var keys = Object.keys(caches[c]);
@@ -2265,10 +2419,60 @@ export const INBOX_BRIDGE_SCRIPT = `
       return msg;
     }
 
-    function refresh(forceUsage, isBackgroundPoll) {
+    function postSnapshotIfNeeded(msg, skipIfUnchanged) {
+      if (isStopped) return;
+      if (skipIfUnchanged) {
+        try {
+          var bodySig = JSON.stringify({
+            activeUrl: msg.activeUrl,
+            activeInstanceUuid: msg.activeInstanceUuid,
+            activeCascadeId: msg.activeCascadeId,
+            isEmptyRoute: msg.isEmptyRoute,
+            instances: msg.instances,
+            cloudTrajectories: msg.cloudTrajectories,
+            usage: msg.usage,
+            error: msg.error
+          });
+          if (bodySig === lastPostedAutoSnapshotBodyJson) {
+            return;
+          }
+          lastPostedAutoSnapshotBodyJson = bodySig;
+        } catch (_) {}
+      } else {
+        try {
+          lastPostedAutoSnapshotBodyJson = JSON.stringify({
+            activeUrl: msg.activeUrl,
+            activeInstanceUuid: msg.activeInstanceUuid,
+            activeCascadeId: msg.activeCascadeId,
+            isEmptyRoute: msg.isEmptyRoute,
+            instances: msg.instances,
+            cloudTrajectories: msg.cloudTrajectories,
+            usage: msg.usage,
+            error: msg.error
+          });
+        } catch (_) {
+          lastPostedAutoSnapshotBodyJson = null;
+        }
+      }
+      postToNative(msg);
+    }
+
+    function refresh(forceUsage, isBackgroundPoll, options) {
       if (isStopped) {
         return Promise.resolve(null);
       }
+      var hadScheduledFullRefresh = Boolean(
+        refreshTimer && scheduledRefreshRequiresFull
+      );
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+        scheduledRefreshRequiresFull = false;
+      }
+      var isLightweight =
+        Boolean(options && options.lightweight) && !hadScheduledFullRefresh;
+      var skipIfUnchanged =
+        Boolean(options && options.skipIfUnchanged) && !hadScheduledFullRefresh;
       var isHiddenBackgroundPoll =
         Boolean(isBackgroundPoll) ||
         (typeof document !== 'undefined' &&
@@ -2278,21 +2482,31 @@ export const INBOX_BRIDGE_SCRIPT = `
       }
       var wantForcedUsage = Boolean(forceUsage);
       if (inFlightRefresh) {
+        var wasFollowUpQueued = pendingFollowUpRefresh;
         pendingFollowUpRefresh = true;
         if (wantForcedUsage) {
           pendingForcedUsageRefresh = true;
         }
-        if (isHiddenBackgroundPoll && !wantForcedUsage) {
-          pendingBackgroundFollowUp = true;
+        if (!wasFollowUpQueued) {
+          pendingBackgroundFollowUp = isHiddenBackgroundPoll && !wantForcedUsage;
+          pendingLightweightFollowUp =
+            isLightweight && !wantForcedUsage && !pendingForcedUsageRefresh;
         } else {
-          pendingBackgroundFollowUp = false;
+          if (!isHiddenBackgroundPoll || wantForcedUsage) {
+            pendingBackgroundFollowUp = false;
+          }
+          if (!isLightweight || wantForcedUsage) {
+            pendingLightweightFollowUp = false;
+          }
         }
         return inFlightRefresh;
       }
       var didForceUsageThisRun = wantForcedUsage || pendingForcedUsageRefresh;
+      var effectiveLightweight = isLightweight && !didForceUsageThisRun;
       pendingFollowUpRefresh = false;
       pendingForcedUsageRefresh = false;
       pendingBackgroundFollowUp = false;
+      pendingLightweightFollowUp = false;
       var runToken = ++activeRefreshToken;
       var isCurrentRun = function() {
         return !isStopped && runToken === activeRefreshToken;
@@ -2323,6 +2537,7 @@ export const INBOX_BRIDGE_SCRIPT = `
             var instanceJobs = [];
             var usageCandidates = [];
             var activeUuids = Object.create(null);
+            var pollStartedAtMs = Date.now();
 
             for (var i = 0; i < rawList.length; i++) {
               (function(inst) {
@@ -2420,11 +2635,18 @@ export const INBOX_BRIDGE_SCRIPT = `
                     };
                   });
 
-                // Antigravity's native sidebar populates all persisted conversations (and
-                // project associations) via JetboxSubscribeToSummaries; GetAllCascadeTrajectories
-                // alone can miss historical/disk-stored chats across projects.
+                // Fast live polls reuse recently-fetched Jetbox history, projects, and
+                // workspace metadata (60s TTL) so live status/approval updates complete
+                // in ~100ms instead of blocking on heavy historical dumps every cycle.
+                var lastMetaAt = lastMetadataFetchedAtMs[uuid] || 0;
+                var needsMetadataSync =
+                  !isHiddenBackgroundPoll &&
+                  (!effectiveLightweight ||
+                    lastMetaAt === 0 ||
+                    pollStartedAtMs - lastMetaAt >= METADATA_SYNC_INTERVAL_MS);
+
                 var localJetboxCacheKey = uuid + ':local';
-                var jetboxTrajJob = isHiddenBackgroundPoll
+                var jetboxTrajJob = !needsMetadataSync
                   ? Promise.resolve({
                       ok: false,
                       cachedSummaries: getCachedJetboxSummariesForInstance(uuid),
@@ -2432,12 +2654,19 @@ export const INBOX_BRIDGE_SCRIPT = `
                     })
                   : fetchJetboxSummariesStream(ctx, uuid, 0, version).then(function(res) {
                       if (res && res.ok && res.summaries) {
+                        var nextLocal = res.complete
+                          ? res.summaries
+                          : mergeTrajectorySummaryMaps(
+                              lastJetboxSummariesCache[localJetboxCacheKey] || null,
+                              res.summaries,
+                              true
+                            );
                         if (isCurrentRun()) {
-                          lastJetboxSummariesCache[localJetboxCacheKey] = res.summaries;
+                          lastJetboxSummariesCache[localJetboxCacheKey] = nextLocal;
                         }
                         return {
                           ok: true,
-                          liveSummaries: res.summaries,
+                          liveSummaries: nextLocal,
                           cachedSummaries: null
                         };
                       }
@@ -2451,10 +2680,10 @@ export const INBOX_BRIDGE_SCRIPT = `
                 // Always fetch live running background tasks (even while backgrounded) so
                 // threads waiting on background commands/timers/workflows never notify early.
                 var bgTasksJob = fetchBackgroundTasksForInstance(ctx, uuid, version, isCurrentRun);
-                var projectsJob = isHiddenBackgroundPoll
+                var projectsJob = !needsMetadataSync
                   ? Promise.resolve(lastProjectsCache[uuid] || null)
                   : fetchProjectsForInstance(ctx, uuid, isCurrentRun);
-                var wsInfoJob = isHiddenBackgroundPoll
+                var wsInfoJob = !needsMetadataSync
                   ? Promise.resolve({
                       workspaceInfos: lastWorkspaceInfosCache[uuid] || null,
                       homeDirUri: lastHomeDirCache[uuid] || null
@@ -2477,7 +2706,7 @@ export const INBOX_BRIDGE_SCRIPT = `
 
                     var extraBackends = [];
                     var fallbackExtraCached = null;
-                    if (!isHiddenBackgroundPoll && Array.isArray(projectsResult)) {
+                    if (needsMetadataSync && Array.isArray(projectsResult)) {
                       var hasCloudProj = false;
                       var hasEntProj = false;
                       for (var pIdx = 0; pIdx < projectsResult.length; pIdx++) {
@@ -2495,7 +2724,7 @@ export const INBOX_BRIDGE_SCRIPT = `
                       } else if (isCurrentRun()) {
                         delete lastJetboxSummariesCache[uuid + ':3'];
                       }
-                    } else if (!isHiddenBackgroundPoll && projectsResult === null) {
+                    } else if (needsMetadataSync && projectsResult === null) {
                       var cachedCloud = lastJetboxSummariesCache[uuid + ':2'];
                       var cachedEnt = lastJetboxSummariesCache[uuid + ':3'];
                       if (cachedCloud) fallbackExtraCached = cachedCloud;
@@ -2513,12 +2742,19 @@ export const INBOX_BRIDGE_SCRIPT = `
                               var bCacheKey = uuid + ':' + getJetboxBackendKey(b);
                               return fetchJetboxSummariesStream(ctx, uuid, b, version).then(function(res) {
                                 if (res && res.ok && res.summaries) {
+                                  var nextBackendMap = res.complete
+                                    ? res.summaries
+                                    : mergeTrajectorySummaryMaps(
+                                        lastJetboxSummariesCache[bCacheKey] || null,
+                                        res.summaries,
+                                        true
+                                      );
                                   if (isCurrentRun()) {
-                                    lastJetboxSummariesCache[bCacheKey] = res.summaries;
+                                    lastJetboxSummariesCache[bCacheKey] = nextBackendMap;
                                   }
                                   return {
                                     ok: true,
-                                    liveSummaries: res.summaries,
+                                    liveSummaries: nextBackendMap,
                                     cachedSummaries: null
                                   };
                                 }
@@ -2559,6 +2795,14 @@ export const INBOX_BRIDGE_SCRIPT = `
                             ? mergeTrajectorySummaryMaps(cachedJetboxMap, extra.cachedSummaries, true)
                             : extra.cachedSummaries;
                         }
+                      }
+
+                      if (
+                        needsMetadataSync &&
+                        isCurrentRun() &&
+                        (anyLiveJetboxOk || Array.isArray(projectsResult) || wsResult.workspaceInfos !== null)
+                      ) {
+                        lastMetadataFetchedAtMs[uuid] = Date.now();
                       }
 
                       var anyTrajOk = Boolean(cascadeResult.ok || anyLiveJetboxOk);
@@ -2613,13 +2857,16 @@ export const INBOX_BRIDGE_SCRIPT = `
             }
 
             var instancesPromise = Promise.all(instanceJobs);
-            var usageJob = fetchUsageFromCandidates(
-              ctx,
-              usageCandidates,
-              didForceUsageThisRun,
-              isHiddenBackgroundPoll,
-              isCurrentRun
-            );
+            var skipUsageThisRun = isHiddenBackgroundPoll || effectiveLightweight;
+            var usageJob = skipUsageThisRun
+              ? Promise.resolve(lastUsageCache)
+              : fetchUsageFromCandidates(
+                  ctx,
+                  usageCandidates,
+                  didForceUsageThisRun,
+                  isHiddenBackgroundPoll,
+                  isCurrentRun
+                );
 
             return instancesPromise.then(function(instancesPayload) {
               if (!isCurrentRun()) {
@@ -2627,27 +2874,40 @@ export const INBOX_BRIDGE_SCRIPT = `
               }
               lastInstancesPayloadCache = instancesPayload;
 
+              if (skipUsageThisRun) {
+                var fastRoute = parseRouteFromLocation();
+                postSnapshotIfNeeded(
+                  buildSnapshotNativePayload(
+                    fastRoute,
+                    instancesPayload,
+                    lastUsageCache,
+                    null
+                  ),
+                  skipIfUnchanged
+                );
+                return;
+              }
+
               return new Promise(function(resolveSnapshot) {
                 var emittedInitialSnapshot = false;
-                var inlineBudgetTimer = isHiddenBackgroundPoll
-                  ? null
-                  : trackTimeoutId(setTimeout(function() {
-                      inlineBudgetTimer = null;
-                      if (emittedInitialSnapshot || !isCurrentRun()) {
-                        return;
-                      }
-                      emittedInitialSnapshot = true;
-                      var fallbackRoute = parseRouteFromLocation();
-                      postToNative(
-                        buildSnapshotNativePayload(
-                          fallbackRoute,
-                          instancesPayload,
-                          lastUsageCache,
-                          null
-                        )
-                      );
-                      resolveSnapshot();
-                    }, USAGE_INLINE_BUDGET_MS));
+                var inlineBudgetTimer = trackTimeoutId(setTimeout(function() {
+                  inlineBudgetTimer = null;
+                  if (emittedInitialSnapshot || !isCurrentRun()) {
+                    return;
+                  }
+                  emittedInitialSnapshot = true;
+                  var fallbackRoute = parseRouteFromLocation();
+                  postSnapshotIfNeeded(
+                    buildSnapshotNativePayload(
+                      fallbackRoute,
+                      instancesPayload,
+                      lastUsageCache,
+                      null
+                    ),
+                    false
+                  );
+                  resolveSnapshot();
+                }, USAGE_INLINE_BUDGET_MS));
 
                 usageJob.then(function(usagePayload) {
                   if (inlineBudgetTimer !== null) {
@@ -2664,25 +2924,27 @@ export const INBOX_BRIDGE_SCRIPT = `
                   var latestRoute = parseRouteFromLocation();
                   if (!emittedInitialSnapshot) {
                     emittedInitialSnapshot = true;
-                    postToNative(
+                    postSnapshotIfNeeded(
                       buildSnapshotNativePayload(
                         latestRoute,
                         instancesPayload,
                         usagePayload,
                         null
-                      )
+                      ),
+                      skipIfUnchanged
                     );
                     resolveSnapshot();
                     return;
                   }
                   if (usagePayload) {
-                    postToNative(
+                    postSnapshotIfNeeded(
                       buildSnapshotNativePayload(
                         latestRoute,
                         lastInstancesPayloadCache,
                         usagePayload,
                         null
-                      )
+                      ),
+                      false
                     );
                   }
                 });
@@ -2695,7 +2957,7 @@ export const INBOX_BRIDGE_SCRIPT = `
             return;
           }
           var latestRoute = parseRouteFromLocation();
-          postToNative(
+          postSnapshotIfNeeded(
             buildSnapshotNativePayload(
               latestRoute,
               lastInstancesPayloadCache.length > 0
@@ -2703,7 +2965,8 @@ export const INBOX_BRIDGE_SCRIPT = `
                 : [],
               lastUsageCache,
               err && err.message ? String(err.message) : 'Unable to query Antigravity instances'
-            )
+            ),
+            false
           );
         })
         .then(function() {
@@ -2719,6 +2982,7 @@ export const INBOX_BRIDGE_SCRIPT = `
             pendingFollowUpRefresh = false;
             pendingForcedUsageRefresh = false;
             pendingBackgroundFollowUp = false;
+            pendingLightweightFollowUp = false;
             return;
           }
           if (
@@ -2728,13 +2992,20 @@ export const INBOX_BRIDGE_SCRIPT = `
             var nextForceUsage =
               pendingForcedUsageRefresh && !didForceUsageThisRun;
             var nextIsBg = pendingBackgroundFollowUp && !nextForceUsage;
+            var nextIsLightweight = pendingLightweightFollowUp && !nextForceUsage && !nextIsBg;
             pendingFollowUpRefresh = false;
             pendingForcedUsageRefresh = false;
             pendingBackgroundFollowUp = false;
-            return refresh(nextForceUsage, nextIsBg);
+            pendingLightweightFollowUp = false;
+            return refresh(
+              nextForceUsage,
+              nextIsBg,
+              nextIsLightweight ? { lightweight: true } : undefined
+            );
           }
           pendingForcedUsageRefresh = false;
           pendingBackgroundFollowUp = false;
+          pendingLightweightFollowUp = false;
         });
 
       return inFlightRefresh;
@@ -2756,6 +3027,7 @@ export const INBOX_BRIDGE_SCRIPT = `
         pendingFollowUpRefresh = false;
         pendingForcedUsageRefresh = false;
         pendingBackgroundFollowUp = false;
+        pendingLightweightFollowUp = false;
         return true;
       }
       return false;
@@ -2788,16 +3060,23 @@ export const INBOX_BRIDGE_SCRIPT = `
       return refresh(false, true);
     }
 
-    function scheduleRefresh(delayMs) {
+    function scheduleRefresh(delayMs, lightweight) {
       if (isStopped) return;
       var wait = typeof delayMs === 'number' && delayMs >= 0 ? delayMs : 250;
+      var wantFull = !lightweight;
       if (refreshTimer) {
+        if (scheduledRefreshRequiresFull) {
+          wantFull = true;
+        }
         clearTimeout(refreshTimer);
       }
+      scheduledRefreshRequiresFull = wantFull;
       refreshTimer = setTimeout(function() {
+        var runFull = scheduledRefreshRequiresFull;
         refreshTimer = null;
+        scheduledRefreshRequiresFull = false;
         if (!isStopped) {
-          refresh();
+          refresh(false, false, runFull ? undefined : { lightweight: true });
         }
       }, wait);
     }
@@ -2819,7 +3098,7 @@ export const INBOX_BRIDGE_SCRIPT = `
           });
           return callProxyJson(ctx, instanceUuid, UPDATE_ANNOTATIONS_PATH, body).then(
             function() {
-              scheduleRefresh(400);
+              scheduleRefresh(300, true);
               return true;
             }
           );
@@ -4203,6 +4482,7 @@ export const INBOX_BRIDGE_SCRIPT = `
                     : null) || projectPayload;
                 var resolvedId =
                   (typeof createdProj.id === 'string' && createdProj.id) || newProjectId;
+                delete lastMetadataFetchedAtMs[instanceUuid];
                 scheduleRefresh(150);
                 postToNative({
                   type: 'AGY_INBOX_CREATE_PROJECT_RESULT',
@@ -4228,6 +4508,7 @@ export const INBOX_BRIDGE_SCRIPT = `
                     if (hasConnectRpcError(wsRes)) {
                       throw createErr;
                     }
+                    delete lastMetadataFetchedAtMs[instanceUuid];
                     scheduleRefresh(150);
                     postToNative({
                       type: 'AGY_INBOX_CREATE_PROJECT_RESULT',
@@ -4368,6 +4649,12 @@ export const INBOX_BRIDGE_SCRIPT = `
           return;
         }
 
+        if (data.type === 'AGY_REMOTE_INTERACTION_HINT') {
+          if (!hasValidVisibleFrameSource) return;
+          scheduleRefresh(250, true);
+          return;
+        }
+
         if (data.type === 'URL_CHANGED') {
           if (!hasValidVisibleFrameSource) return;
           var rawChangedPath = typeof data.path === 'string' ? data.path : '';
@@ -4474,7 +4761,7 @@ export const INBOX_BRIDGE_SCRIPT = `
           ) {
             scheduleHiddenRealtimeRefresh();
           } else {
-            scheduleRefresh(300);
+            scheduleRefresh(200, true);
           }
         }
 
@@ -4491,7 +4778,7 @@ export const INBOX_BRIDGE_SCRIPT = `
           ) {
             scheduleHiddenRealtimeRefresh();
           } else {
-            scheduleRefresh(350);
+            scheduleRefresh(250, true);
           }
         }
       } catch (_) {}
@@ -4572,12 +4859,12 @@ export const INBOX_BRIDGE_SCRIPT = `
     function onWindowFocus() {
       if (isStopped) return;
       syncFullBleedWorkspace();
-      scheduleRefresh(250);
+      scheduleRefresh(200, true);
     }
 
     function onWindowOnline() {
       if (isStopped) return;
-      scheduleRefresh(350);
+      scheduleRefresh(300, true);
     }
 
     window.addEventListener('focus', onWindowFocus);
@@ -4598,7 +4885,7 @@ export const INBOX_BRIDGE_SCRIPT = `
       }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       syncFullBleedWorkspace();
-      refresh(false);
+      refresh(false, false, { lightweight: true, skipIfUnchanged: true });
     }, POLL_INTERVAL_MS);
 
     var bootstrapDelays = [0, 350, 1100, 2600, 5200];
@@ -4650,6 +4937,12 @@ export const INBOX_BRIDGE_SCRIPT = `
           clearTimeout(refreshTimer);
           refreshTimer = null;
         }
+        scheduledRefreshRequiresFull = false;
+        pendingFollowUpRefresh = false;
+        pendingForcedUsageRefresh = false;
+        pendingBackgroundFollowUp = false;
+        pendingLightweightFollowUp = false;
+        lastPostedAutoSnapshotBodyJson = null;
         if (fullBleedTimer) {
           clearTimeout(fullBleedTimer);
           fullBleedTimer = null;
@@ -4710,13 +5003,18 @@ export const INBOX_BRIDGE_SCRIPT = `
 })();
 `;
 
-export function buildInboxRefreshScript(forceUsage: boolean = false): string {
+export function buildInboxRefreshScript(
+  forceUsage: boolean = false,
+  lightweight: boolean = false,
+): string {
   const serializedForce = forceUsage ? 'true' : 'false';
+  const serializedOptions =
+    lightweight && !forceUsage ? ', false, { lightweight: true }' : '';
   return `
 (function() {
   try {
     if (window.__agyInboxBridge && typeof window.__agyInboxBridge.refresh === 'function') {
-      window.__agyInboxBridge.refresh(${serializedForce});
+      window.__agyInboxBridge.refresh(${serializedForce}${serializedOptions});
     }
   } catch (_) {}
   return true;

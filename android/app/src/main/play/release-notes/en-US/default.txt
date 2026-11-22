@@ -1,4 +1,4 @@
-• Updated app icon to the clean monochrome mark with a crisp REMOTE badge.
-• Fixed the left sidebar handle overlapping controls during the onboarding tour and reset scroll position between steps.
-• Added a step-by-step Desktop App & Antigravity CLI Remote Control setup guide (with copyable commands & official docs link) to onboarding.
-• Linked the Friction Ventures landing page, Privacy Policy, and Terms of Service in-app and in Play metadata.
+• Much faster live sync: separated quick status & approval polling from heavy historical/project metadata syncs.
+• Fixed redundant notifications and sticky yellow handles right after answering questions or approving actions.
+• Smoother, non-jumpy sidebar with memoized thread cards, deterministic ordering, and progressive pagination.
+• Faster background keep-alive polling and silent Android notification updates that never re-alert for the same prompt.

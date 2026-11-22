@@ -308,4 +308,11 @@ export type InboxBridgeMessage =
       activeUrl?: string;
       activeInstanceUuid?: string | null;
       activeCascadeId?: string | null;
+    }
+  | {
+      type: 'AGY_INBOX_USER_INTERACTION';
+      instanceUuid?: string | null;
+      cascadeId?: string | null;
+      action: 'interact' | 'cancel';
+      interactedAtMs: number;
     };

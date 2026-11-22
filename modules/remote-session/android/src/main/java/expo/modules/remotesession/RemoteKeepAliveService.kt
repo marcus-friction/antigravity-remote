@@ -289,7 +289,7 @@ class RemoteKeepAliveService : Service() {
     private const val NOTIFICATION_ID = 4201
     private const val DEFAULT_MINUTES = 30
     private const val MAX_MINUTES = 60
-    private const val POLL_INTERVAL_MS = 20_000L
+    private const val POLL_INTERVAL_MS = 10_000L
     const val ACTION_STOP_KEEP_ALIVE = "expo.modules.remotesession.STOP_KEEP_ALIVE"
     const val EXTRA_DURATION_MINUTES = "duration_minutes"
     private const val EXTRA_GENERATION = "generation"

@@ -32,7 +32,14 @@ const MAX_USAGE_MODELS = 48;
 const MAX_USAGE_CREDITS = 12;
 const MAX_TRACKED_TRANSITION_ENTRIES = 500;
 const MAX_SUBAGENT_PARENT_ENTRIES = 1000;
+export const USER_INTERACTION_GRACE_MS = 5_000;
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9._-]+$/;
+
+export interface PendingUserInteractionState {
+  interactedAtMs: number;
+  action: 'interact' | 'cancel';
+  suppressedReason: string | null;
+}
 
 /**
  * Matches Antigravity thinking/effort-level suffixes on model labels
@@ -1014,6 +1021,10 @@ function parseTrajectoriesForSource(params: {
   preservedQueryParams: Readonly<Record<string, string>>;
   locallyReadAtByThreadId: Readonly<Record<string, number>>;
   completedUnreadAtByThreadId?: Readonly<Record<string, number>>;
+  pendingUserInteractionByThreadId?: Readonly<
+    Record<string, PendingUserInteractionState>
+  >;
+  nowMs?: number;
   isAppForeground?: boolean;
   isDrawerOpen?: boolean;
   subagentParentByKey?: Record<string, string>;
@@ -1030,6 +1041,8 @@ function parseTrajectoriesForSource(params: {
     preservedQueryParams,
     locallyReadAtByThreadId,
     completedUnreadAtByThreadId = {},
+    pendingUserInteractionByThreadId = {},
+    nowMs = Date.now(),
     isAppForeground = true,
     isDrawerOpen = false,
     subagentParentByKey,
@@ -1519,17 +1532,41 @@ function parseTrajectoriesForSource(params: {
     let attentionKind: InboxAttentionKind;
     let needsAttention: boolean;
     let attentionReason: string;
+    let effectiveWaitingStepCount = effectiveWaitingSteps.length;
+
+    const pendingInteraction = pendingUserInteractionByThreadId[compositeId];
+    const hasFreshPendingInteraction =
+      Boolean(pendingInteraction) &&
+      nowMs - pendingInteraction.interactedAtMs <= USER_INTERACTION_GRACE_MS;
 
     if (effectiveWaitingSteps.length > 0) {
-      attentionKind = 'approval';
-      needsAttention = true;
-      attentionReason =
+      const candidateApprovalReason =
         ownWaitingSteps.length > 0
           ? describeWaitingSteps(ownWaitingSteps, null)
           : describeWaitingSteps(
               bubbledWaitingSteps,
               bubbled?.subagentRole ?? 'Subagent',
             );
+      const isSuppressedByRecentInteraction =
+        hasFreshPendingInteraction &&
+        Boolean(pendingInteraction.suppressedReason) &&
+        pendingInteraction.suppressedReason === candidateApprovalReason;
+      if (isSuppressedByRecentInteraction) {
+        effectiveWaitingStepCount = 0;
+        if (pendingInteraction.action === 'cancel') {
+          attentionKind = 'idle';
+          needsAttention = false;
+          attentionReason = 'Interrupted';
+        } else {
+          attentionKind = 'running';
+          needsAttention = false;
+          attentionReason = 'Agent is working…';
+        }
+      } else {
+        attentionKind = 'approval';
+        needsAttention = true;
+        attentionReason = candidateApprovalReason;
+      }
     } else if (hasUnresolvedError && terminationFailure) {
       attentionKind = 'error';
       needsAttention = true;
@@ -1627,7 +1664,7 @@ function parseTrajectoriesForSource(params: {
       needsAttention,
       attentionReason,
       stepCount,
-      waitingStepCount: effectiveWaitingSteps.length,
+      waitingStepCount: effectiveWaitingStepCount,
       lastModifiedAtMs,
       lastUserViewAtMs,
       isActiveThread,
@@ -2658,6 +2695,10 @@ export function buildInboxSnapshot(
   isAppForeground: boolean = true,
   completedUnreadAtByThreadId: Readonly<Record<string, number>> = {},
   isDrawerOpen: boolean = false,
+  pendingUserInteractionByThreadId: Readonly<
+    Record<string, PendingUserInteractionState>
+  > = {},
+  nowMs: number = Date.now(),
 ): InboxSnapshot {
   const referenceUrl = message.activeUrl ?? fallbackActiveUrl ?? null;
   const { instanceUuid: activeInstanceUuid, cascadeId: activeCascadeId } =
@@ -2736,6 +2777,8 @@ export function buildInboxSnapshot(
           preservedQueryParams,
           locallyReadAtByThreadId,
           completedUnreadAtByThreadId,
+          pendingUserInteractionByThreadId,
+          nowMs,
           isAppForeground,
           isDrawerOpen,
           subagentParentByKey,
@@ -2757,6 +2800,8 @@ export function buildInboxSnapshot(
         preservedQueryParams,
         locallyReadAtByThreadId,
         completedUnreadAtByThreadId,
+        pendingUserInteractionByThreadId,
+        nowMs,
         isAppForeground,
         isDrawerOpen,
         subagentParentByKey,
@@ -2765,7 +2810,14 @@ export function buildInboxSnapshot(
   }
 
   if (allProjects.length > 0 || allThreads.length > 0) {
-    const projectsByInstance = new Map<
+    const projectIndexByInstance = new Map<
+      string,
+      {
+        nonArchived: ServerProjectPoolIndex;
+        archived: ServerProjectPoolIndex;
+      }
+    >();
+    const rawBuckets = new Map<
       string,
       {
         nonArchived: InboxServerProject[];
@@ -2773,10 +2825,10 @@ export function buildInboxSnapshot(
       }
     >();
     for (const proj of allProjects) {
-      let bucket = projectsByInstance.get(proj.instanceUuid);
+      let bucket = rawBuckets.get(proj.instanceUuid);
       if (!bucket) {
         bucket = { nonArchived: [], archived: [] };
-        projectsByInstance.set(proj.instanceUuid, bucket);
+        rawBuckets.set(proj.instanceUuid, bucket);
       }
       if (proj.archived) {
         bucket.archived.push(proj);
@@ -2784,15 +2836,21 @@ export function buildInboxSnapshot(
         bucket.nonArchived.push(proj);
       }
     }
+    for (const [instUuid, bucket] of rawBuckets.entries()) {
+      projectIndexByInstance.set(instUuid, {
+        nonArchived: buildServerProjectPoolIndex(bucket.nonArchived),
+        archived: buildServerProjectPoolIndex(bucket.archived),
+      });
+    }
 
     for (const thread of allThreads) {
-      const instBucket = projectsByInstance.get(thread.instanceUuid);
+      const instIndex = projectIndexByInstance.get(thread.instanceUuid);
       const lookupIds = new Set<string>([thread.cascadeId, thread.trajectoryId]);
-      const matchedServerProject = instBucket
-        ? matchServerProjectForThreadTiered(
+      const matchedServerProject = instIndex
+        ? matchServerProjectForThreadIndexed(
             thread,
-            instBucket.nonArchived,
-            instBucket.archived,
+            instIndex.nonArchived,
+            instIndex.archived,
             lookupIds,
           )
         : undefined;
@@ -2821,7 +2879,11 @@ export function buildInboxSnapshot(
     if (b.lastModifiedAtMs !== a.lastModifiedAtMs) {
       return b.lastModifiedAtMs - a.lastModifiedAtMs;
     }
-    return a.title.localeCompare(b.title);
+    const titleDiff = a.title.localeCompare(b.title);
+    if (titleDiff !== 0) {
+      return titleDiff;
+    }
+    return a.id.localeCompare(b.id);
   });
 
   const resolvedFetchedAtMs =
@@ -2879,6 +2941,11 @@ export function reconcileRunningThreadTransitions(params: {
   knownRunningThreadIds: Set<string>;
   completedUnreadAtByThreadId: Record<string, number>;
   locallyReadAtByThreadId: Record<string, number>;
+  pendingUserInteractionByThreadId?: Record<
+    string,
+    PendingUserInteractionState
+  >;
+  nowMs?: number;
   fallbackActiveUrl?: string | null;
   isAppForeground?: boolean;
   isDrawerOpen?: boolean;
@@ -2888,19 +2955,67 @@ export function reconcileRunningThreadTransitions(params: {
     knownRunningThreadIds,
     completedUnreadAtByThreadId,
     locallyReadAtByThreadId,
+    pendingUserInteractionByThreadId,
+    nowMs = Date.now(),
     fallbackActiveUrl,
     isAppForeground = true,
     isDrawerOpen = false,
   } = params;
 
-  const preliminary = buildInboxSnapshot(
-    message,
-    locallyReadAtByThreadId,
-    fallbackActiveUrl,
-    isAppForeground,
-    completedUnreadAtByThreadId,
-    isDrawerOpen,
-  );
+  // Prune expired or already-resolved pending user interaction entries against
+  // the raw server state before classifying the snapshot.
+  let reusableRawPreliminary: InboxSnapshot | null = null;
+  if (
+    pendingUserInteractionByThreadId &&
+    Object.keys(pendingUserInteractionByThreadId).length > 0
+  ) {
+    const rawPreliminary = buildInboxSnapshot(
+      message,
+      locallyReadAtByThreadId,
+      fallbackActiveUrl,
+      isAppForeground,
+      completedUnreadAtByThreadId,
+      isDrawerOpen,
+      {},
+      nowMs,
+    );
+    const rawById = new Map<string, InboxThreadItem>();
+    for (const t of rawPreliminary.threads) {
+      rawById.set(t.id, t);
+    }
+    for (const [threadId, entry] of Object.entries(
+      pendingUserInteractionByThreadId,
+    )) {
+      const serverThread = rawById.get(threadId);
+      const isExpired = nowMs - entry.interactedAtMs > USER_INTERACTION_GRACE_MS;
+      const isServerCleared =
+        !serverThread || serverThread.attentionKind !== 'approval';
+      const isDifferentPrompt =
+        Boolean(serverThread) &&
+        serverThread!.attentionKind === 'approval' &&
+        Boolean(entry.suppressedReason) &&
+        serverThread!.attentionReason !== entry.suppressedReason;
+      if (isExpired || isServerCleared || isDifferentPrompt) {
+        delete pendingUserInteractionByThreadId[threadId];
+      }
+    }
+    if (Object.keys(pendingUserInteractionByThreadId).length === 0) {
+      reusableRawPreliminary = rawPreliminary;
+    }
+  }
+
+  const preliminary =
+    reusableRawPreliminary ??
+    buildInboxSnapshot(
+      message,
+      locallyReadAtByThreadId,
+      fallbackActiveUrl,
+      isAppForeground,
+      completedUnreadAtByThreadId,
+      isDrawerOpen,
+      pendingUserInteractionByThreadId ?? {},
+      nowMs,
+    );
 
   let needsRebuild = false;
   for (const thread of preliminary.threads) {
@@ -2974,6 +3089,8 @@ export function reconcileRunningThreadTransitions(params: {
     isAppForeground,
     completedUnreadAtByThreadId,
     isDrawerOpen,
+    pendingUserInteractionByThreadId ?? {},
+    nowMs,
   );
 }
 
@@ -2987,6 +3104,10 @@ export function applyLocalStateToSnapshot(
     activeInstanceUuid: string | null;
     activeCascadeId: string | null;
     locallyReadAtByThreadId: Readonly<Record<string, number>>;
+    pendingUserInteractionByThreadId?: Readonly<
+      Record<string, PendingUserInteractionState>
+    >;
+    nowMs?: number;
     isAppForeground?: boolean;
     isDrawerOpen?: boolean;
   },
@@ -2995,6 +3116,8 @@ export function applyLocalStateToSnapshot(
     activeInstanceUuid,
     activeCascadeId,
     locallyReadAtByThreadId,
+    pendingUserInteractionByThreadId = {},
+    nowMs = Date.now(),
     isAppForeground = true,
     isDrawerOpen = false,
   } = params;
@@ -3005,6 +3128,30 @@ export function applyLocalStateToSnapshot(
       activeCascadeId !== null &&
       (activeCascadeId === thread.cascadeId ||
         activeCascadeId === thread.trajectoryId);
+
+    const pendingInteraction = pendingUserInteractionByThreadId[thread.id];
+    if (
+      thread.attentionKind === 'approval' &&
+      pendingInteraction &&
+      nowMs - pendingInteraction.interactedAtMs <= USER_INTERACTION_GRACE_MS &&
+      Boolean(pendingInteraction.suppressedReason) &&
+      pendingInteraction.suppressedReason === thread.attentionReason
+    ) {
+      return {
+        ...thread,
+        isActiveThread,
+        attentionKind:
+          pendingInteraction.action === 'cancel'
+            ? ('idle' as const)
+            : ('running' as const),
+        needsAttention: false,
+        waitingStepCount: 0,
+        attentionReason:
+          pendingInteraction.action === 'cancel'
+            ? 'Interrupted'
+            : 'Agent is working…',
+      };
+    }
 
     const locallyReadAtMs = locallyReadAtByThreadId[thread.id] ?? 0;
     const isLocallyCleared =
@@ -3060,7 +3207,11 @@ export function applyLocalStateToSnapshot(
     if (b.lastModifiedAtMs !== a.lastModifiedAtMs) {
       return b.lastModifiedAtMs - a.lastModifiedAtMs;
     }
-    return a.title.localeCompare(b.title);
+    const titleDiff = a.title.localeCompare(b.title);
+    if (titleDiff !== 0) {
+      return titleDiff;
+    }
+    return a.id.localeCompare(b.id);
   });
 
   return {
@@ -3068,6 +3219,198 @@ export function applyLocalStateToSnapshot(
     activeInstanceUuid,
     activeCascadeId,
     threads: updatedThreads,
+  };
+}
+
+function areThreadItemsEqual(a: InboxThreadItem, b: InboxThreadItem): boolean {
+  return (
+    a.id === b.id &&
+    a.cascadeId === b.cascadeId &&
+    a.trajectoryId === b.trajectoryId &&
+    a.title === b.title &&
+    a.projectId === b.projectId &&
+    a.projectName === b.projectName &&
+    a.workspaceName === b.workspaceName &&
+    a.workspaceUri === b.workspaceUri &&
+    a.instanceUuid === b.instanceUuid &&
+    a.instanceName === b.instanceName &&
+    a.source === b.source &&
+    a.targetUrl === b.targetUrl &&
+    a.childPath === b.childPath &&
+    a.attentionKind === b.attentionKind &&
+    a.needsAttention === b.needsAttention &&
+    a.attentionReason === b.attentionReason &&
+    a.stepCount === b.stepCount &&
+    a.waitingStepCount === b.waitingStepCount &&
+    a.lastModifiedAtMs === b.lastModifiedAtMs &&
+    a.lastUserViewAtMs === b.lastUserViewAtMs &&
+    a.isActiveThread === b.isActiveThread &&
+    a.isPinned === b.isPinned &&
+    a.hasRunningSubagents === b.hasRunningSubagents &&
+    (a.backgroundTaskCount ?? 0) === (b.backgroundTaskCount ?? 0)
+  );
+}
+
+function areInstancesEqual(
+  a: readonly InboxInstanceSummary[],
+  b: readonly InboxInstanceSummary[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].uuid !== b[i].uuid ||
+      a[i].name !== b[i].name ||
+      a[i].status !== b[i].status ||
+      a[i].version !== b[i].version ||
+      a[i].homeDirUri !== b[i].homeDirUri
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areStringArraysEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function areServerProjectsEqual(
+  a: readonly InboxServerProject[] | undefined,
+  b: readonly InboxServerProject[] | undefined,
+): boolean {
+  if (a === b) return true;
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i++) {
+    if (
+      listA[i].id !== listB[i].id ||
+      listA[i].projectId !== listB[i].projectId ||
+      listA[i].name !== listB[i].name ||
+      listA[i].workspaceUri !== listB[i].workspaceUri ||
+      listA[i].archived !== listB[i].archived ||
+      listA[i].updatedAtMs !== listB[i].updatedAtMs ||
+      !areStringArraysEqual(listA[i].workspaceUris, listB[i].workspaceUris) ||
+      !areStringArraysEqual(listA[i].conversationIds, listB[i].conversationIds)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areSubagentParentMapsEqual(
+  a: Readonly<Record<string, string>> | undefined,
+  b: Readonly<Record<string, string>> | undefined,
+): boolean {
+  if (a === b) return true;
+  const keysA = a ? Object.keys(a) : [];
+  const keysB = b ? Object.keys(b) : [];
+  if (keysA.length !== keysB.length) return false;
+  if (!a || !b) return keysA.length === 0 && keysB.length === 0;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function areUsageSnapshotsEqual(
+  a: UsageStatsSnapshot | null | undefined,
+  b: UsageStatsSnapshot | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (
+    a.sourceInstanceUuid !== b.sourceInstanceUuid ||
+    a.sourceInstanceName !== b.sourceInstanceName ||
+    a.planName !== b.planName ||
+    a.accountEmail !== b.accountEmail ||
+    a.lowestRemainingFraction !== b.lowestRemainingFraction ||
+    a.error !== b.error ||
+    a.credits.length !== b.credits.length ||
+    a.groups.length !== b.groups.length ||
+    a.models.length !== b.models.length
+  ) {
+    return false;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Preserves unchanged `InboxThreadItem` and top-level `InboxSnapshot` references
+ * across polls so React skips redundant sidebar re-renders and keeps scrolling smooth.
+ */
+export function reconcileSnapshotReferences(
+  prev: InboxSnapshot,
+  next: InboxSnapshot,
+): InboxSnapshot {
+  if (prev === next) {
+    return prev;
+  }
+
+  const prevById = new Map<string, InboxThreadItem>();
+  for (const item of prev.threads) {
+    prevById.set(item.id, item);
+  }
+
+  let threadsIdentical = prev.threads.length === next.threads.length;
+  const stabilizedThreads = next.threads.map((item, idx) => {
+    const existing = prevById.get(item.id);
+    if (existing && areThreadItemsEqual(existing, item)) {
+      if (threadsIdentical && prev.threads[idx] !== existing) {
+        threadsIdentical = false;
+      }
+      return existing;
+    }
+    threadsIdentical = false;
+    return item;
+  });
+
+  const finalThreads = threadsIdentical ? prev.threads : stabilizedThreads;
+  const instancesEqual = areInstancesEqual(prev.instances, next.instances);
+  const projectsEqual = areServerProjectsEqual(prev.projects, next.projects);
+  const usageEqual = areUsageSnapshotsEqual(prev.usage, next.usage);
+  const subagentsEqual = areSubagentParentMapsEqual(
+    prev.subagentParentByKey,
+    next.subagentParentByKey,
+  );
+
+  if (
+    prev.fetchedAtMs > 0 &&
+    threadsIdentical &&
+    instancesEqual &&
+    projectsEqual &&
+    usageEqual &&
+    subagentsEqual &&
+    prev.activeInstanceUuid === next.activeInstanceUuid &&
+    prev.activeCascadeId === next.activeCascadeId &&
+    prev.error === next.error
+  ) {
+    return prev;
+  }
+
+  return {
+    ...next,
+    instances: instancesEqual ? prev.instances : next.instances,
+    threads: finalThreads,
+    projects: projectsEqual ? prev.projects : next.projects,
+    usage: usageEqual ? prev.usage : next.usage,
+    ...(subagentsEqual
+      ? prev.subagentParentByKey
+        ? { subagentParentByKey: prev.subagentParentByKey }
+        : {}
+      : next.subagentParentByKey
+        ? { subagentParentByKey: next.subagentParentByKey }
+        : {}),
   };
 }
 
@@ -3463,7 +3806,11 @@ export function buildProjectGroups(
       if (b.lastModifiedAtMs !== a.lastModifiedAtMs) {
         return b.lastModifiedAtMs - a.lastModifiedAtMs;
       }
-      return a.title.localeCompare(b.title);
+      const titleCmp = a.title.localeCompare(b.title);
+      if (titleCmp !== 0) {
+        return titleCmp;
+      }
+      return a.id.localeCompare(b.id);
     });
   }
 
@@ -3494,7 +3841,11 @@ export function buildProjectGroups(
     if (b.latestModifiedAtMs !== a.latestModifiedAtMs) {
       return b.latestModifiedAtMs - a.latestModifiedAtMs;
     }
-    return a.name.localeCompare(b.name);
+    const nameCmp = a.name.localeCompare(b.name);
+    if (nameCmp !== 0) {
+      return nameCmp;
+    }
+    return a.id.localeCompare(b.id);
   });
 
   return groups;
@@ -3515,6 +3866,225 @@ export function resolveThreadProjectName(
   }
   const fromUri = extractLastSegmentFromUri(thread.workspaceUri);
   return fromUri ? truncateText(fromUri, 72) : null;
+}
+
+interface ServerProjectPoolIndex {
+  byProjectId: Map<string, InboxServerProject>;
+  byConversationId: Map<string, InboxServerProject>;
+  byWorkspaceUriKey: Map<string, InboxServerProject>;
+  ancestorUriEntries: Array<{ uriKey: string; project: InboxServerProject }>;
+  byExactName: Map<string, InboxServerProject[]>;
+  bySlug: Map<string, InboxServerProject[]>;
+}
+
+function buildServerProjectPoolIndex(
+  projects: readonly InboxServerProject[],
+): ServerProjectPoolIndex {
+  const byProjectId = new Map<string, InboxServerProject>();
+  const byConversationId = new Map<string, InboxServerProject>();
+  const byWorkspaceUriKey = new Map<string, InboxServerProject>();
+  const ancestorUriEntries: Array<{
+    uriKey: string;
+    project: InboxServerProject;
+  }> = [];
+  const byExactName = new Map<string, InboxServerProject[]>();
+  const bySlug = new Map<string, InboxServerProject[]>();
+
+  const addNameKey = (
+    map: Map<string, InboxServerProject[]>,
+    key: string,
+    project: InboxServerProject,
+  ) => {
+    const list = map.get(key);
+    if (!list) {
+      map.set(key, [project]);
+    } else if (!list.includes(project)) {
+      list.push(project);
+    }
+  };
+
+  for (const proj of projects) {
+    if (proj.projectId && !byProjectId.has(proj.projectId)) {
+      byProjectId.set(proj.projectId, proj);
+    }
+    for (const cid of proj.conversationIds) {
+      if (!byConversationId.has(cid)) {
+        byConversationId.set(cid, proj);
+      }
+    }
+    const normProjName = proj.name.normalize('NFC').trim().toLowerCase();
+    if (normProjName) {
+      addNameKey(byExactName, normProjName, proj);
+    }
+    const projSlug = normalizeProjectSlugKey(proj.name);
+    if (projSlug) {
+      addNameKey(bySlug, projSlug, proj);
+    }
+    for (const uri of proj.workspaceUris) {
+      const uriKey = normalizeWorkspaceUriKey(uri);
+      if (uriKey) {
+        if (!byWorkspaceUriKey.has(uriKey)) {
+          byWorkspaceUriKey.set(uriKey, proj);
+        }
+        if (uriKey.startsWith('/') && getCanonicalPathSegmentCount(uriKey) >= 2) {
+          ancestorUriEntries.push({ uriKey, project: proj });
+        }
+      }
+      const seg = extractLastSegmentFromUri(uri);
+      if (seg) {
+        const normSeg = seg.normalize('NFC').trim().toLowerCase();
+        if (normSeg) {
+          addNameKey(byExactName, normSeg, proj);
+        }
+        const segSlug = normalizeProjectSlugKey(seg);
+        if (segSlug) {
+          addNameKey(bySlug, segSlug, proj);
+        }
+      }
+    }
+  }
+
+  return {
+    byProjectId,
+    byConversationId,
+    byWorkspaceUriKey,
+    ancestorUriEntries,
+    byExactName,
+    bySlug,
+  };
+}
+
+function matchServerProjectForThreadIndexed(
+  resolvedThread: InboxThreadItem | undefined,
+  nonArchived: ServerProjectPoolIndex,
+  archived: ServerProjectPoolIndex,
+  lookupIds: ReadonlySet<string>,
+): InboxServerProject | undefined {
+  const orderedPools: readonly ServerProjectPoolIndex[] = [
+    nonArchived,
+    archived,
+  ];
+
+  // Tier 1: Exact projectId match.
+  if (resolvedThread?.projectId) {
+    for (const pool of orderedPools) {
+      const match = pool.byProjectId.get(resolvedThread.projectId);
+      if (match) return match;
+    }
+  }
+
+  // Tier 2: Explicit conversationIds membership.
+  for (const pool of orderedPools) {
+    for (const cid of lookupIds) {
+      const match = pool.byConversationId.get(cid);
+      if (match) return match;
+    }
+  }
+
+  const threadUriKeys: string[] = [];
+  const candidateThreadUris =
+    resolvedThread?.workspaceUris && resolvedThread.workspaceUris.length > 0
+      ? resolvedThread.workspaceUris
+      : resolvedThread?.workspaceUri
+        ? [resolvedThread.workspaceUri]
+        : [];
+  for (const rawUri of candidateThreadUris) {
+    const key = normalizeWorkspaceUriKey(rawUri);
+    if (key && !threadUriKeys.includes(key)) {
+      threadUriKeys.push(key);
+    }
+  }
+
+  // Tier 3: Exact canonical workspace URI match.
+  if (threadUriKeys.length > 0) {
+    for (const pool of orderedPools) {
+      for (const targetUriKey of threadUriKeys) {
+        const match = pool.byWorkspaceUriKey.get(targetUriKey);
+        if (match) return match;
+      }
+    }
+
+    // Tier 4: Deepest unambiguous ancestor workspace URI match.
+    for (const pool of orderedPools) {
+      let bestLength = 0;
+      let bestMatches: InboxServerProject[] = [];
+      for (const targetUriKey of threadUriKeys) {
+        if (!targetUriKey.startsWith('/')) continue;
+        for (const entry of pool.ancestorUriEntries) {
+          if (
+            targetUriKey.length > entry.uriKey.length &&
+            targetUriKey.startsWith(`${entry.uriKey}/`)
+          ) {
+            if (entry.uriKey.length > bestLength) {
+              bestLength = entry.uriKey.length;
+              bestMatches = [entry.project];
+            } else if (
+              entry.uriKey.length === bestLength &&
+              !bestMatches.includes(entry.project)
+            ) {
+              bestMatches.push(entry.project);
+            }
+          }
+        }
+      }
+      if (bestMatches.length === 1) {
+        return bestMatches[0];
+      }
+      if (bestMatches.length > 1) {
+        break;
+      }
+    }
+  }
+
+  const candidateNames: string[] = [];
+  if (resolvedThread?.workspaceName && resolvedThread.workspaceName.trim()) {
+    candidateNames.push(resolvedThread.workspaceName.trim());
+  }
+  for (const rawUri of candidateThreadUris) {
+    const seg = extractLastSegmentFromUri(rawUri);
+    if (seg && !candidateNames.includes(seg)) {
+      candidateNames.push(seg);
+    }
+  }
+
+  // Tier 5: Unambiguous exact project name or workspace folder basename match.
+  for (const pool of orderedPools) {
+    let hadAmbiguousMatchInPool = false;
+    for (const candName of candidateNames) {
+      const targetName = candName.normalize('NFC').toLowerCase();
+      const nameMatches = pool.byExactName.get(targetName);
+      if (nameMatches && nameMatches.length === 1) {
+        return nameMatches[0];
+      }
+      if (nameMatches && nameMatches.length > 1) {
+        hadAmbiguousMatchInPool = true;
+      }
+    }
+    if (hadAmbiguousMatchInPool) {
+      break;
+    }
+  }
+
+  // Tier 6: Unambiguous Unicode-aware normalized slug match.
+  for (const pool of orderedPools) {
+    let hadAmbiguousSlugInPool = false;
+    for (const candName of candidateNames) {
+      const targetSlug = normalizeProjectSlugKey(candName);
+      if (!targetSlug) continue;
+      const slugMatches = pool.bySlug.get(targetSlug);
+      if (slugMatches && slugMatches.length === 1) {
+        return slugMatches[0];
+      }
+      if (slugMatches && slugMatches.length > 1) {
+        hadAmbiguousSlugInPool = true;
+      }
+    }
+    if (hadAmbiguousSlugInPool) {
+      break;
+    }
+  }
+
+  return undefined;
 }
 
 function matchServerProjectForThreadTiered(
@@ -4187,6 +4757,30 @@ export function parseInboxBridgeMessage(
             : parsed.activeCascadeId === null
               ? null
               : undefined,
+      };
+    }
+
+    case 'AGY_INBOX_USER_INTERACTION': {
+      const action = parsed.action === 'cancel' ? 'cancel' : 'interact';
+      return {
+        type: 'AGY_INBOX_USER_INTERACTION',
+        instanceUuid:
+          typeof parsed.instanceUuid === 'string' &&
+          SAFE_ID_PATTERN.test(parsed.instanceUuid)
+            ? parsed.instanceUuid
+            : null,
+        cascadeId:
+          typeof parsed.cascadeId === 'string' &&
+          SAFE_ID_PATTERN.test(parsed.cascadeId)
+            ? parsed.cascadeId
+            : null,
+        action,
+        interactedAtMs:
+          typeof parsed.interactedAtMs === 'number' &&
+          Number.isFinite(parsed.interactedAtMs) &&
+          parsed.interactedAtMs > 0
+            ? parsed.interactedAtMs
+            : Date.now(),
       };
     }
 
