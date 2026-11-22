@@ -1,3 +1,4 @@
-• Added a first-launch Quick Intro Tour to explain navigation and let you choose Action Notifications, notification permission, and optional Background Keep-Alive (both Off by default, replayable in Settings).
-• Updated app icon with a distinct REMOTE badge and refined launcher & Play Store branding.
-• Includes Projects drawer, docked tablet/foldable sidebar, and opt-in locked-screen color-coded notification cards.
+• Updated app icon to the clean monochrome mark with a crisp REMOTE badge.
+• Fixed the left sidebar handle overlapping controls during the onboarding tour and reset scroll position between steps.
+• Added a step-by-step Desktop App & Antigravity CLI Remote Control setup guide (with copyable commands & official docs link) to onboarding.
+• Linked the Friction Ventures landing page, Privacy Policy, and Terms of Service in-app and in Play metadata.

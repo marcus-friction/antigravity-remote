@@ -1,5 +1,5 @@
 import * as Linking from 'expo-linking';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Platform,
   ScrollView,
@@ -11,6 +11,9 @@ import {
 import {
   IOS_KEEP_ALIVE_ENABLED_MINUTES,
   KEEP_ALIVE_DURATION_OPTIONS,
+  PRIVACY_POLICY_URL,
+  REMOTE_CONTROL_DOCS_URL,
+  TERMS_OF_SERVICE_URL,
 } from '../constants/config';
 import { ANTIGRAVITY_THEME } from '../constants/theme';
 import {
@@ -40,7 +43,8 @@ export interface IntroTourModalProps {
 }
 
 const { colors } = ANTIGRAVITY_THEME;
-const TOTAL_STEPS = 3;
+const TOTAL_STEPS = 4;
+const MONO_FONT = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 
 export const IntroTourModal: React.FC<IntroTourModalProps> = ({
   visible,
@@ -58,12 +62,19 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
   const [step, setStep] = useState<number>(0);
   const [isRequestingPermission, setIsRequestingPermission] =
     useState<boolean>(false);
+  const scrollRef = useRef<ScrollView | null>(null);
 
   useEffect(() => {
     if (visible) {
       setStep(0);
     }
   }, [visible]);
+
+  useEffect(() => {
+    if (visible) {
+      scrollRef.current?.scrollTo?.({ y: 0, animated: false });
+    }
+  }, [step, visible]);
 
   useEffect(() => {
     if (!onRegisterBackHandler) return;
@@ -105,12 +116,18 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
     void Linking.openSettings().catch(() => undefined);
   };
 
+  const handleOpenRemoteDocs = () => {
+    void Linking.openURL(REMOTE_CONTROL_DOCS_URL).catch(() => undefined);
+  };
+
   const renderPermissionCard = (contextHint: string) => {
     if (notificationPermissionStatus === 'not_required') {
       return (
         <View style={[styles.permissionCard, styles.permissionCardGranted]}>
           <View style={styles.permissionStatusRow}>
-            <View style={[styles.statusDot, { backgroundColor: colors.running }]} />
+            <View
+              style={[styles.statusDot, { backgroundColor: colors.running }]}
+            />
             <Text style={styles.permissionTitleGranted}>
               Notifications ready on this device
             </Text>
@@ -124,7 +141,9 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
       return (
         <View style={[styles.permissionCard, styles.permissionCardGranted]}>
           <View style={styles.permissionStatusRow}>
-            <View style={[styles.statusDot, { backgroundColor: colors.running }]} />
+            <View
+              style={[styles.statusDot, { backgroundColor: colors.running }]}
+            />
             <Text style={styles.permissionTitleGranted}>
               Notification permission granted
             </Text>
@@ -138,7 +157,9 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
       return (
         <View style={[styles.permissionCard, styles.permissionCardWarning]}>
           <View style={styles.permissionStatusRow}>
-            <View style={[styles.statusDot, { backgroundColor: colors.approval }]} />
+            <View
+              style={[styles.statusDot, { backgroundColor: colors.approval }]}
+            />
             <Text style={styles.permissionTitleWarning}>
               Notifications are blocked in System Settings
             </Text>
@@ -189,6 +210,13 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
     );
   };
 
+  const nextButtonLabel =
+    step === 0
+      ? 'Next: Connect Machine'
+      : step === 1
+        ? 'Next: Notifications'
+        : 'Next: Background';
+
   return (
     <View
       testID="intro-tour-overlay"
@@ -203,7 +231,7 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
       >
         <View style={styles.topRow}>
           <View style={styles.stepDotsRow}>
-            {[0, 1, 2].map((index) => (
+            {[0, 1, 2, 3].map((index) => (
               <View
                 key={index}
                 style={[
@@ -231,6 +259,7 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
         </View>
 
         <ScrollView
+          ref={scrollRef}
           style={styles.scrollBody}
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
@@ -299,20 +328,133 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
                   />
                   <View style={styles.featureTextWrap}>
                     <Text style={styles.featureTitle}>
-                      Direct /remote-control Handoff
+                      Local &amp; Private by Design
                     </Text>
                     <Text style={styles.featureBody}>
-                      Paste any /remote-control URL or machine ID in Settings to
-                      jump straight into a session. No developer servers or
+                      Connects directly to antigravity.google.com using your
+                      Google account. Zero developer servers, analytics, or
                       tracking.
                     </Text>
                   </View>
                 </View>
               </View>
+
+              <View style={styles.legalLinksRow}>
+                <TouchableOpacity
+                  onPress={() =>
+                    void Linking.openURL(PRIVACY_POLICY_URL).catch(
+                      () => undefined,
+                    )
+                  }
+                  accessibilityRole="link"
+                  accessibilityLabel="Intro tour Privacy Policy"
+                >
+                  <Text style={styles.legalLinkText}>Privacy Policy</Text>
+                </TouchableOpacity>
+                <Text style={styles.legalSeparator}>•</Text>
+                <TouchableOpacity
+                  onPress={() =>
+                    void Linking.openURL(TERMS_OF_SERVICE_URL).catch(
+                      () => undefined,
+                    )
+                  }
+                  accessibilityRole="link"
+                  accessibilityLabel="Intro tour Terms of Service"
+                >
+                  <Text style={styles.legalLinkText}>Terms of Service</Text>
+                </TouchableOpacity>
+              </View>
             </View>
           ) : null}
 
           {step === 1 ? (
+            <View style={styles.stepContent}>
+              <Text style={styles.title}>Connect Your Desktop or CLI</Text>
+              <Text style={styles.subtitle}>
+                Sign in with the same Google Account on your workstation and
+                this device, then enable Remote Control using any of these
+                options:
+              </Text>
+
+              <View style={styles.featureList}>
+                <View style={styles.setupCard}>
+                  <Text style={styles.setupCardTitle}>
+                    1. Antigravity Desktop App
+                  </Text>
+                  <Text style={styles.featureBody}>
+                    Open Settings (Cmd+, or Ctrl+,) → Application → turn Enable
+                    Remote Control to On. Optionally set a Device Name so your
+                    machine is easy to spot in the sidebar.
+                  </Text>
+                </View>
+
+                <View style={styles.setupCard}>
+                  <Text style={styles.setupCardTitle}>
+                    2. Antigravity CLI — Always-On Daemon
+                  </Text>
+                  <Text style={styles.featureBody}>
+                    Best for servers &amp; dev workstations — stays reachable
+                    even when no terminal window is open:
+                  </Text>
+                  <View style={styles.codeBlock}>
+                    <Text selectable={true} style={styles.codeText}>
+                      agy remote-control start --name &quot;my-workstation&quot;
+                    </Text>
+                  </View>
+                  <Text style={styles.setupFootNote}>
+                    Check name with{' '}
+                    <Text style={styles.inlineCode}>
+                      agy remote-control status
+                    </Text>{' '}
+                    • Stop with{' '}
+                    <Text style={styles.inlineCode}>
+                      agy remote-control stop
+                    </Text>
+                  </Text>
+                </View>
+
+                <View style={styles.setupCard}>
+                  <Text style={styles.setupCardTitle}>
+                    3. Antigravity CLI — Current Terminal Session
+                  </Text>
+                  <Text style={styles.featureBody}>
+                    Step away from an active terminal task with live two-way
+                    sync:
+                  </Text>
+                  <View style={styles.codeBlock}>
+                    <Text selectable={true} style={styles.codeText}>
+                      /remote-control   # or launch: agy --remote-control
+                    </Text>
+                  </View>
+                  <Text style={styles.setupFootNote}>
+                    Pick the machine in the sidebar or paste its printed URL in
+                    Settings → Open Link or Machine ID.
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.neutralInfoBox}>
+                <Text style={styles.neutralInfoText}>
+                  Keep your host machine powered on and online while using
+                  Remote Control (or use Cloud Remote Agents directly on
+                  eligible Google AI Pro/Ultra plans).
+                </Text>
+              </View>
+
+              <TouchableOpacity
+                style={styles.docsLinkButton}
+                onPress={handleOpenRemoteDocs}
+                accessibilityRole="link"
+                accessibilityLabel="Open official Remote Control guide"
+              >
+                <Text style={styles.docsLinkButtonText}>
+                  Read Google&apos;s Official Remote Control Guide ↗
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+
+          {step === 2 ? (
             <View style={styles.stepContent}>
               <Text style={styles.title}>Choose Action Notifications</Text>
               <Text style={styles.subtitle}>
@@ -366,7 +508,9 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
                               selected ? styles.radioOuterSelected : null,
                             ]}
                           >
-                            {selected ? <View style={styles.radioInner} /> : null}
+                            {selected ? (
+                              <View style={styles.radioInner} />
+                            ) : null}
                           </View>
                           <Text
                             style={[
@@ -391,23 +535,22 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
                 })}
               </View>
 
-              {actionNotificationMode !== 'off'
-                ? renderPermissionCard(
-                    'Android/iOS notification permission lets this app display local action cards when your agent needs attention.',
-                  )
-                : (
-                    <View style={styles.neutralInfoBox}>
-                      <Text style={styles.neutralInfoText}>
-                        Notifications stay off and no notification permission
-                        will be requested. You can turn them on anytime in
-                        Settings.
-                      </Text>
-                    </View>
-                  )}
+              {actionNotificationMode !== 'off' ? (
+                renderPermissionCard(
+                  'Android/iOS notification permission lets this app display local action cards when your agent needs attention.',
+                )
+              ) : (
+                <View style={styles.neutralInfoBox}>
+                  <Text style={styles.neutralInfoText}>
+                    Notifications stay off and no notification permission will
+                    be requested. You can turn them on anytime in Settings.
+                  </Text>
+                </View>
+              )}
             </View>
           ) : null}
 
-          {step === 2 ? (
+          {step === 3 ? (
             <View style={styles.stepContent}>
               <Text style={styles.title}>Stay Connected in Background</Text>
               <Text style={styles.subtitle}>
@@ -563,9 +706,7 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
               accessibilityRole="button"
               accessibilityLabel="Intro tour next"
             >
-              <Text style={styles.primaryButtonText}>
-                {step === 0 ? 'Next: Notifications' : 'Next: Background'}
-              </Text>
+              <Text style={styles.primaryButtonText}>{nextButtonLabel}</Text>
             </TouchableOpacity>
           ) : (
             <TouchableOpacity
@@ -588,8 +729,9 @@ export const IntroTourModal: React.FC<IntroTourModalProps> = ({
 const styles = StyleSheet.create({
   backdrop: {
     ...StyleSheet.absoluteFillObject,
-    zIndex: 50,
-    backgroundColor: 'rgba(6, 7, 10, 0.86)',
+    zIndex: 100,
+    elevation: 24,
+    backgroundColor: 'rgba(6, 7, 10, 0.88)',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 16,
@@ -609,7 +751,7 @@ const styles = StyleSheet.create({
   },
   cardTablet: {
     width: '100%',
-    maxWidth: 520,
+    maxWidth: 540,
   },
   topRow: {
     flexDirection: 'row',
@@ -663,7 +805,7 @@ const styles = StyleSheet.create({
     paddingVertical: 18,
   },
   stepContent: {
-    gap: 14,
+    gap: 13,
   },
   eyebrowPill: {
     alignSelf: 'flex-start',
@@ -721,6 +863,69 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
     fontSize: 12.5,
     lineHeight: 18,
+  },
+  setupCard: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    padding: 12,
+    gap: 6,
+  },
+  setupCardTitle: {
+    color: colors.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  codeBlock: {
+    backgroundColor: colors.well,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginTop: 2,
+  },
+  codeText: {
+    color: colors.primaryText,
+    fontFamily: MONO_FONT,
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  inlineCode: {
+    color: colors.textSecondary,
+    fontFamily: MONO_FONT,
+    fontSize: 11.5,
+  },
+  setupFootNote: {
+    color: colors.textMuted,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  docsLinkButton: {
+    alignSelf: 'flex-start',
+    paddingVertical: 4,
+  },
+  docsLinkButtonText: {
+    color: colors.primaryText,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  legalLinksRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 2,
+  },
+  legalLinkText: {
+    color: colors.primaryText,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  legalSeparator: {
+    color: colors.textPlaceholder,
+    fontSize: 12,
   },
   optionsStack: {
     gap: 9,
@@ -958,7 +1163,7 @@ const styles = StyleSheet.create({
   },
   primaryButton: {
     flex: 1,
-    maxWidth: 230,
+    maxWidth: 240,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 18,

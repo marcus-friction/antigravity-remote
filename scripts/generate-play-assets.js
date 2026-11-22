@@ -26,6 +26,7 @@ const GRAPHICS_DIR = path.join(
 );
 const APP_ICON_PATH = path.join(ROOT, 'assets/icon.png');
 const ADAPTIVE_ICON_PATH = path.join(ROOT, 'assets/adaptive-icon.png');
+const LOGO_BASE_PATH = path.join(ROOT, 'assets/logo-base.png');
 
 const THEME = {
   canvas: '#0B0B0E',
@@ -102,55 +103,19 @@ function findChromiumBinary() {
   );
 }
 
+const LOGO_BASE_DATA_URI = `data:image/png;base64,${fs
+  .readFileSync(LOGO_BASE_PATH)
+  .toString('base64')}`;
+
 function renderBrandIconSvg({ size = 512, transparentBg = false } = {}) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 1024 1024">
-  <defs>
-    <radialGradient id="bgGlow" cx="30%" cy="22%" r="78%">
-      <stop offset="0%" stop-color="#223150"/>
-      <stop offset="48%" stop-color="#141821"/>
-      <stop offset="100%" stop-color="#0C0E13"/>
-    </radialGradient>
-    <linearGradient id="termFill" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1D2434"/>
-      <stop offset="100%" stop-color="#111520"/>
-    </linearGradient>
-    <linearGradient id="termStroke" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#8AB4F8" stop-opacity="0.72"/>
-      <stop offset="100%" stop-color="#2F71E3" stop-opacity="0.35"/>
-    </linearGradient>
-    <linearGradient id="pillFill" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#3B82F6"/>
-      <stop offset="100%" stop-color="#2563EB"/>
-    </linearGradient>
-    <filter id="softShadow" x="-20%" y="-20%" width="140%" height="170%">
-      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.55"/>
-    </filter>
-  </defs>
-  ${transparentBg ? '' : '<rect width="1024" height="1024" fill="url(#bgGlow)"/>'}
-  <!-- Centered strictly within Android adaptive icon 66% safe circle (r=338 around 512,512) -->
-  <g filter="url(#softShadow)">
-    <!-- Remote Workstation Terminal Window -->
-    <rect x="224" y="256" width="444" height="316" rx="44" fill="url(#termFill)" stroke="url(#termStroke)" stroke-width="12"/>
-    <!-- Top window bar divider -->
-    <line x1="236" y1="334" x2="656" y2="334" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="4"/>
-    <!-- Semantic status dots (working / approval / accent) -->
-    <circle cx="280" cy="296" r="13.5" fill="#34D399"/>
-    <circle cx="322" cy="296" r="13.5" fill="#F59E0B"/>
-    <circle cx="364" cy="296" r="13.5" fill="#60A5FA"/>
-    <!-- Crisp >_ command prompt -->
-    <path d="M292 404 L368 452 L292 500" fill="none" stroke="#F8FAFC" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
-    <rect x="398" y="482" width="124" height="28" rx="14" fill="#60A5FA"/>
-  </g>
-  <!-- Wireless Remote Broadcast Arcs (top-right, inside safe circle) -->
-  <g fill="none" stroke-linecap="round">
-    <path d="M684 294 A68 68 0 0 1 730 340" stroke="#93C5FD" stroke-width="19"/>
-    <path d="M700 246 A120 120 0 0 1 782 328" stroke="#60A5FA" stroke-width="19" stroke-opacity="0.9"/>
-    <path d="M716 198 A172 172 0 0 1 834 316" stroke="#3279F9" stroke-width="17" stroke-opacity="0.68"/>
-  </g>
-  <!-- Bold High-Contrast REMOTE Pill Badge -->
-  <g filter="url(#softShadow)">
-    <rect x="266" y="616" width="492" height="122" rx="61" fill="url(#pillFill)" stroke="#93C5FD" stroke-opacity="0.45" stroke-width="6"/>
-    <text x="512" y="700" text-anchor="middle" fill="#FFFFFF" font-family='"Noto Sans", "DejaVu Sans", "Liberation Sans", sans-serif' font-size="64" font-weight="800" letter-spacing="10">REMOTE</text>
+  ${transparentBg ? '' : '<rect width="1024" height="1024" fill="#121417"/>'}
+  <!-- Original greyed-out mark shifted slightly upward inside Android's 66% adaptive safe circle -->
+  <image href="${LOGO_BASE_DATA_URI}" x="0" y="-82" width="1024" height="1024" preserveAspectRatio="xMidYMid meet"/>
+  <!-- Sleek understated monochrome REMOTE label strictly inside the r=338 adaptive safe circle -->
+  <g>
+    <rect x="304" y="658" width="416" height="96" rx="48" fill="rgba(255, 255, 255, 0.10)" stroke="rgba(255, 255, 255, 0.30)" stroke-width="4.5"/>
+    <text x="512" y="725" text-anchor="middle" fill="#E8EBF2" font-family='"Noto Sans", "DejaVu Sans", "Liberation Sans", sans-serif' font-size="52" font-weight="700" letter-spacing="11">REMOTE</text>
   </g>
 </svg>`;
 }
@@ -1650,7 +1615,7 @@ function settingsDrawerHtml({ widthStyle }) {
         </div>
         <div class="signout-btn">Sign Out of Google Account</div>
         <div style="text-align:center;font-size:13px;color:${THEME.textMuted};">
-          Privacy Policy • Open Source (MIT)
+          Privacy Policy • Terms • Open Source (MIT)
         </div>
       </div>
     </div>

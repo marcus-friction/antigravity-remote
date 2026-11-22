@@ -546,6 +546,24 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
   const [isIntroTourOpen, setIsIntroTourOpen] = useState<boolean>(false);
   const [notificationPermissionStatus, setNotificationPermissionStatus] =
     useState<NotificationPermissionStatus>('undetermined');
+  const notificationPermissionStatusRef =
+    useRef<NotificationPermissionStatus>('undetermined');
+  const setNotificationPermissionStatusSynced = useCallback(
+    (
+      next:
+        | NotificationPermissionStatus
+        | ((
+            prev: NotificationPermissionStatus,
+          ) => NotificationPermissionStatus),
+    ) => {
+      setNotificationPermissionStatus((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        notificationPermissionStatusRef.current = resolved;
+        return resolved;
+      });
+    },
+    [],
+  );
   const [drawerInitialMode, setDrawerInitialMode] =
     useState<DrawerMode>('inbox');
   const [isInboxRefreshing, setIsInboxRefreshing] = useState<boolean>(false);
@@ -671,17 +689,17 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
       setIsIntroTourOpen(shouldShowIntroTour);
       if (Platform.OS === 'android') {
         if (typeof Platform.Version === 'number' && Platform.Version < 33) {
-          setNotificationPermissionStatus('not_required');
+          setNotificationPermissionStatusSynced('not_required');
         } else {
           try {
             const granted = await PermissionsAndroid?.check?.(
               'android.permission.POST_NOTIFICATIONS' as any,
             );
-            setNotificationPermissionStatus(
+            setNotificationPermissionStatusSynced(
               granted ? 'granted' : 'undetermined',
             );
           } catch {
-            setNotificationPermissionStatus('undetermined');
+            setNotificationPermissionStatusSynced('undetermined');
           }
         }
       }
@@ -792,7 +810,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
       return;
     }
     if (typeof Platform.Version === 'number' && Platform.Version < 33) {
-      setNotificationPermissionStatus('not_required');
+      setNotificationPermissionStatusSynced('not_required');
       return;
     }
     try {
@@ -800,16 +818,16 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         'android.permission.POST_NOTIFICATIONS' as any,
       );
       if (granted) {
-        setNotificationPermissionStatus('granted');
+        setNotificationPermissionStatusSynced('granted');
       } else {
-        setNotificationPermissionStatus((prev) =>
+        setNotificationPermissionStatusSynced((prev) =>
           prev === 'denied' ? 'denied' : 'undetermined',
         );
       }
     } catch {
       // Ignore permission check errors on restricted profiles/ROMs.
     }
-  }, []);
+  }, [setNotificationPermissionStatusSynced]);
 
   const handleRequestNotificationPermission =
     useCallback(async (): Promise<NotificationPermissionStatus> => {
@@ -820,7 +838,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
           const nextStatus: NotificationPermissionStatus = granted
             ? 'granted'
             : 'denied';
-          setNotificationPermissionStatus(nextStatus);
+          setNotificationPermissionStatusSynced(nextStatus);
           return nextStatus;
         } catch {
           return 'undetermined';
@@ -831,7 +849,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         typeof Platform.Version !== 'number' ||
         Platform.Version < 33
       ) {
-        setNotificationPermissionStatus('not_required');
+        setNotificationPermissionStatusSynced('not_required');
         return 'not_required';
       }
       notificationPermissionRequestedRef.current = true;
@@ -839,20 +857,20 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
       try {
         const alreadyGranted = await PermissionsAndroid?.check?.(permission);
         if (alreadyGranted) {
-          setNotificationPermissionStatus('granted');
+          setNotificationPermissionStatusSynced('granted');
           return 'granted';
         }
         const result = await PermissionsAndroid?.request?.(permission);
         const grantedValue = PermissionsAndroid?.RESULTS?.GRANTED ?? 'granted';
         const nextStatus: NotificationPermissionStatus =
           result === grantedValue ? 'granted' : 'denied';
-        setNotificationPermissionStatus(nextStatus);
+        setNotificationPermissionStatusSynced(nextStatus);
         return nextStatus;
       } catch {
         // Ignore permission request errors on restricted profiles/ROMs.
         return 'undetermined';
       }
-    }, []);
+    }, [setNotificationPermissionStatusSynced]);
 
   const requestNotificationPermissionIfNeeded = useCallback(() => {
     if (notificationPermissionRequestedRef.current) {
@@ -1992,6 +2010,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
   const handleChangeActionNotificationMode = useCallback(
     (mode: ActionNotificationMode) => {
       if (isResettingSessionRef.current) return;
+      const previousMode = actionNotificationModeRef.current;
       actionNotificationModeRef.current = mode;
       setActionNotificationMode(mode);
       void saveActionNotificationMode(mode);
@@ -2001,8 +2020,16 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         void clearNativeActionNotification?.();
         return;
       }
-      notificationPermissionRequestedRef.current = false;
-      requestNotificationPermissionIfNeeded();
+      // Only auto-request notification permission when transitioning from Off -> enabled
+      // and not already denied, avoiding Android's 2-strike permanent denial trap when
+      // users compare Approvals vs All Attention.
+      if (
+        previousMode === 'off' &&
+        notificationPermissionStatusRef.current !== 'denied'
+      ) {
+        notificationPermissionRequestedRef.current = false;
+        requestNotificationPermissionIfNeeded();
+      }
     },
     [requestNotificationPermissionIfNeeded],
   );
@@ -3209,6 +3236,7 @@ export const RemoteWebView: React.FC<RemoteWebViewProps> = ({
         <LeftNavigationDrawer
           visible={isDrawerOpen}
           docked={isTabletLayout}
+          hideHandle={isIntroTourOpen}
           initialMode={drawerInitialMode}
           drawerModeRequestKey={drawerModeRequestKey}
           focusInboxRequestKey={focusInboxRequestKey}

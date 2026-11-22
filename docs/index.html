@@ -4,6 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" />
+  <meta http-equiv="refresh" content="0; url=https://frictionventures.com/antigravity-remote" />
+  <link rel="canonical" href="https://frictionventures.com/antigravity-remote" />
   <title>Remote Client for Antigravity — Open-Source Mobile Companion</title>
   <style>
     :root {
@@ -77,13 +79,23 @@
     <p>
       An independent, open-source Android and iOS mobile companion client for <code>https://antigravity.google.com</code> featuring a cross-workstation Thread Inbox, project-grouped chats, docked tablet &amp; foldable sidebar, live model quota tracking, opt-in local action notifications &amp; bounded background keep-alive, CLI handoff URLs (<code>/r/&lt;instance-id&gt;</code>), and hardware-isolated session hygiene.
     </p>
+    <h2 style="color:#F1F5F9;font-size:1.15rem;margin-top:26px;margin-bottom:8px;">Connecting Your Desktop App or CLI</h2>
+    <p>Sign in with the same Google Account on your workstation and phone, then enable Remote Control:</p>
+    <ul>
+      <li><strong>Antigravity Desktop App:</strong> Open <strong>Settings</strong> (<code>Cmd+,</code> / <code>Ctrl+,</code>) &rarr; <strong>Application</strong> &rarr; toggle <strong>Enable Remote Control</strong> to <strong>On</strong>.</li>
+      <li><strong>Antigravity CLI (Always-On Daemon):</strong> Run <code>agy remote-control start --name "my-workstation"</code> to stay reachable in the background (<code>agy remote-control status</code> / <code>stop</code>).</li>
+      <li><strong>Antigravity CLI (Active Session):</strong> Run <code>/remote-control</code> inside <code>agy</code> (or launch <code>agy --remote-control</code>), then pick the machine in the sidebar or paste its link in <strong>Settings &rarr; Open Link or Machine ID</strong>.</li>
+    </ul>
     <div class="links">
-      <a class="btn" href="./privacy-policy.html">Privacy Policy</a>
+      <a class="btn" href="https://frictionventures.com/antigravity-remote">Visit Official Page</a>
+      <a class="btn secondary" href="https://frictionventures.com/antigravity-remote/privacy-policy">Privacy Policy</a>
+      <a class="btn secondary" href="https://frictionventures.com/antigravity-remote/terms-of-service">Terms of Service</a>
+      <a class="btn secondary" href="https://antigravity.google/docs/remote-control" rel="noopener noreferrer">Official Remote Control Docs</a>
       <a class="btn secondary" href="https://github.com/marcus-friction/antigravity-remote" rel="noopener noreferrer">Source Code (GitHub)</a>
       <a class="btn secondary" href="mailto:antigravity-remote@frictionventures.com">Support Contact</a>
     </div>
     <footer>
-      Published by Friction Ventures under the MIT License. Independent open-source wrapper; not affiliated with or endorsed by Google LLC.
+      Published by Friction Ventures GmbH under the MIT License. Independent open-source wrapper; not affiliated with or endorsed by Google LLC.
     </footer>
   </main>
 </body>

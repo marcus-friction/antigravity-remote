@@ -2,6 +2,27 @@
 
 An Android and iOS wrapper for `https://antigravity.google.com`, built with Expo SDK 55, React Native 0.83, and TypeScript. Native development builds are required; the local website-data module is not included in Expo Go.
 
+- **Website:** [frictionventures.com/antigravity-remote](https://frictionventures.com/antigravity-remote)
+- **Privacy Policy:** [frictionventures.com/antigravity-remote/privacy-policy](https://frictionventures.com/antigravity-remote/privacy-policy)
+- **Terms of Service:** [frictionventures.com/antigravity-remote/terms-of-service](https://frictionventures.com/antigravity-remote/terms-of-service)
+
+## Connecting your desktop or CLI (Remote Control)
+
+Sign in with the **same Google Account** on your host machine and in this app, keep your host powered on and online, and enable Remote Control using any of these official methods (see [Google's Remote Control guide](https://antigravity.google/docs/remote-control)):
+
+1. **Antigravity Desktop App:** Open **Settings** (`Cmd+,` or `Ctrl+,`) → **Application** → toggle **Enable Remote Control** to **On** (optionally set a **Device Name** so it is easy to identify in the sidebar).
+2. **Antigravity CLI — Always-On Headless Daemon (recommended for servers & workstations):**
+   ```bash
+   agy remote-control start --name "my-workstation"
+   agy remote-control status   # show daemon status and instance name
+   agy remote-control stop     # stop and unregister the daemon
+   ```
+   Registers an OS background service (`systemd` user service on Linux, LaunchAgent on macOS, Scheduled Task on Windows) so your machine remains reachable even when no terminal is open.
+3. **Antigravity CLI — Interactive Terminal Session:**
+   - Inside an active `agy` session, run `/remote-control` (or launch directly with `agy --remote-control`).
+   - Both your terminal and mobile app stay synchronized in real time until you exit the CLI or run `/remote-control off`. Select the machine in the sidebar or paste the printed `https://antigravity.google.com/r/<instance-id>` URL under **Settings → Open Link or Machine ID**.
+4. **Cloud Remote Agents (no local machine required):** On eligible personal Google AI Pro / Ultra plans, you can also run cloud-hosted sessions directly at `antigravity.google.com`.
+
 ## Sessions and navigation
 
 - Google account pages load in a persistent WebView. Sign-in and 2FA behavior depends on Google's embedded-browser support and needs testing on real devices; a browser user agent does not guarantee compatibility.

@@ -8,11 +8,19 @@ export const ANTIGRAVITY_DASHBOARD_URL = 'https://antigravity.google.com';
 
 export const GOOGLE_ACCOUNTS_URL = 'https://accounts.google.com';
 
+export const WEBSITE_URL = 'https://frictionventures.com/antigravity-remote';
+
 export const PRIVACY_POLICY_URL =
-  'https://marcus-friction.github.io/antigravity-remote/privacy-policy.html';
+  'https://frictionventures.com/antigravity-remote/privacy-policy';
+
+export const TERMS_OF_SERVICE_URL =
+  'https://frictionventures.com/antigravity-remote/terms-of-service';
 
 export const SOURCE_REPO_URL =
   'https://github.com/marcus-friction/antigravity-remote';
+
+export const REMOTE_CONTROL_DOCS_URL =
+  'https://antigravity.google/docs/remote-control';
 
 export const CUSTOM_APP_SCHEME = 'antigravity-remote:';
 

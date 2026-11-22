@@ -1,5 +1,11 @@
 Remote Client for Antigravity is an independent, open-source mobile companion client for accessing https://antigravity.google.com on Android phones and tablets.
 
+HOW TO CONNECT YOUR MACHINE
+Sign in with the same Google Account on your workstation and phone, then enable Remote Control:
+• Antigravity Desktop App: Settings → Application → toggle Enable Remote Control On.
+• Antigravity CLI (Always-On Daemon): Run `agy remote-control start --name "my-workstation"` (check with `agy remote-control status`; stop with `agy remote-control stop`).
+• Antigravity CLI (Current Session): Run `/remote-control` inside `agy` or launch `agy --remote-control`, then pick the machine in the sidebar or paste its printed URL under Settings → Open Link or Machine ID.
+
 KEY FEATURES
 • Cross-Workstation Thread Inbox & Projects: Monitor pending tool/question approvals (including subagent prompts), execution errors, and unread completions across all connected workstations, browse conversations grouped by server project, create or add remote projects, and switch threads instantly with preserved scroll position and one-tap Mark read.
 • Adaptive Tablet & Foldable Layout: Uses a docked side-by-side navigation sidebar on wide tablet and unfolded screens, and automatically opens the drawer on phones whenever archiving or navigating leaves an empty workspace screen.
@@ -15,7 +21,7 @@ KEY FEATURES
 PRIVACY & SECURITY
 • Zero Off-Device Telemetry: Operates no backend servers, analytics SDKs, or advertising trackers.
 • Local-Only Storage: Session cookies remain strictly on your device with Android Auto Backup and device-to-device transfer disabled.
-• Open Source (MIT License): Source code and security architecture are publicly auditable at https://github.com/marcus-friction/antigravity-remote.
+• Open Source (MIT License): Source code and security architecture are publicly auditable at https://github.com/marcus-friction/antigravity-remote. More info, Privacy Policy, and Terms of Service at https://frictionventures.com/antigravity-remote.
 
 DISCLAIMER
-Remote Client for Antigravity is an independent, unofficial open-source client developed by Friction Ventures and is not affiliated with, sponsored by, or endorsed by Google LLC.
+Remote Client for Antigravity is an independent, unofficial open-source client developed by Friction Ventures GmbH and is not affiliated with, sponsored by, or endorsed by Google LLC.

@@ -286,6 +286,7 @@ describe('End-to-End <App /> Flow', () => {
     await saveLastActiveUrl(
       'https://antigravity.google.com/r/saved-workstation',
     );
+    mockSecureStoreData.set('agy_intro_tour_seen_v1', 'true');
 
     // Simulate OS evicting WebView cookies while app was killed
     mockCookieStore.clear();
@@ -884,6 +885,9 @@ describe('Session and navigation regressions', () => {
     const privacyLink = tree.root
       .findAllByType('TouchableOpacity' as any)
       .find((node) => node.props.accessibilityLabel === 'Privacy Policy')!;
+    const termsLink = tree.root
+      .findAllByType('TouchableOpacity' as any)
+      .find((node) => node.props.accessibilityLabel === 'Terms of Service')!;
     const repoLink = tree.root
       .findAllByType('TouchableOpacity' as any)
       .find(
@@ -891,10 +895,14 @@ describe('Session and navigation regressions', () => {
       )!;
     await act(async () => {
       privacyLink.props.onPress();
+      termsLink.props.onPress();
       repoLink.props.onPress();
     });
     expect(mockOpenURL).toHaveBeenCalledWith(
-      'https://marcus-friction.github.io/antigravity-remote/privacy-policy.html',
+      'https://frictionventures.com/antigravity-remote/privacy-policy',
+    );
+    expect(mockOpenURL).toHaveBeenCalledWith(
+      'https://frictionventures.com/antigravity-remote/terms-of-service',
     );
     expect(mockOpenURL).toHaveBeenCalledWith(
       'https://github.com/marcus-friction/antigravity-remote',
@@ -5053,7 +5061,7 @@ describe('Session and navigation regressions', () => {
     expect(controls().props.visible).toBe(true);
   });
 
-  it('shows the 3-step Quick Intro Tour on first launch with Off defaults, lets users configure notifications/permissions and opt-in keep-alive, supports Back/Skip, and replays from Settings', async () => {
+  it('shows the 4-step Quick Intro Tour on first launch with hidden sidebar handle and Off defaults, explains Desktop/CLI Remote Control setup, lets users configure notifications/permissions and opt-in keep-alive, supports Back/Skip, and replays from Settings', async () => {
     const RNPlatform = require('react-native').Platform;
     RNPlatform.OS = 'android';
     RNPlatform.Version = 35;
@@ -5070,7 +5078,8 @@ describe('Session and navigation regressions', () => {
       tree = renderer.create(<App />);
     });
 
-    // 1. Fresh install opens Intro Tour on Step 1 with both settings Off and zero premature permission/FGS calls
+    // 1. Fresh install opens Intro Tour on Step 1 with both settings Off, zero premature permission/FGS calls,
+    //    and the closed sidebar handle completely hidden so it never overlays onboarding controls/checkboxes.
     const findOverlay = () =>
       tree.root
         .findAllByType('View' as any)
@@ -5081,16 +5090,54 @@ describe('Session and navigation regressions', () => {
         .find((node) => node.props.accessibilityLabel === label);
 
     expect(findOverlay()).toBeDefined();
+    expect(controls().props.hideHandle).toBe(true);
+    expect(findBtn('Open Antigravity drawer')).toBeUndefined();
     expect(controls().props.keepAliveMinutes).toBe(0);
     expect(controls().props.actionNotificationMode).toBe('off');
     expect(mockPermissionsRequest).not.toHaveBeenCalled();
     expect(configureNativeKeepAlive).toHaveBeenLastCalledWith(false, 0, false);
 
-    // 2. Step 1 -> Step 2 (Action Notifications): choosing All Attention requests POST_NOTIFICATIONS.
-    //    When denied, shows Open System Settings CTA; returning to app after granting updates badge live.
+    // Step 1 exposes canonical Friction Ventures Privacy Policy & Terms of Service links
+    await act(async () => {
+      findBtn('Intro tour Privacy Policy')!.props.onPress();
+      findBtn('Intro tour Terms of Service')!.props.onPress();
+    });
+    expect(mockOpenURL).toHaveBeenCalledWith(
+      'https://frictionventures.com/antigravity-remote/privacy-policy',
+    );
+    expect(mockOpenURL).toHaveBeenCalledWith(
+      'https://frictionventures.com/antigravity-remote/terms-of-service',
+    );
+
+    // 2. Step 1 -> Step 2 (Connect Desktop App & CLI): shows exact Remote Control CLI commands and opens official docs link
     await act(async () => {
       findBtn('Intro tour next')!.props.onPress();
     });
+    expect(
+      tree.root
+        .findAllByType('Text' as any)
+        .some(
+          (node) =>
+            typeof node.props.children === 'string' &&
+            node.props.children.includes('agy remote-control start'),
+        ),
+    ).toBe(true);
+    const docsBtn = findBtn('Open official Remote Control guide');
+    expect(docsBtn).toBeDefined();
+    await act(async () => {
+      docsBtn!.props.onPress();
+    });
+    expect(mockOpenURL).toHaveBeenCalledWith(
+      'https://antigravity.google/docs/remote-control',
+    );
+
+    // 3. Step 2 -> Step 3 (Action Notifications): choosing All Attention requests POST_NOTIFICATIONS,
+    //    sidebar handle stays hidden over the radio options, denied path shows Open System Settings CTA,
+    //    and returning to app after granting updates badge live.
+    await act(async () => {
+      findBtn('Intro tour next')!.props.onPress();
+    });
+    expect(findBtn('Open Antigravity drawer')).toBeUndefined();
     await act(async () => {
       findBtn('Tour notifications All Attention')!.props.onPress();
     });
@@ -5099,6 +5146,16 @@ describe('Session and navigation regressions', () => {
     expect(mockPermissionsRequest).toHaveBeenCalledWith(
       'android.permission.POST_NOTIFICATIONS',
     );
+    expect(mockPermissionsRequest).toHaveBeenCalledTimes(1);
+    // Switching between Approvals and All Attention after a denial must NOT re-prompt
+    // Android's OS permission dialog (avoiding Android's 2-strike permanent denial trap).
+    await act(async () => {
+      findBtn('Tour notifications Approvals')!.props.onPress();
+    });
+    await act(async () => {
+      findBtn('Tour notifications All Attention')!.props.onPress();
+    });
+    expect(mockPermissionsRequest).toHaveBeenCalledTimes(1);
     const openSettingsBtn = findBtn('Intro tour open settings');
     expect(openSettingsBtn).toBeDefined();
     await act(async () => {
@@ -5121,7 +5178,7 @@ describe('Session and navigation regressions', () => {
         ),
     ).toBe(true);
 
-    // 3. Step 2 -> Step 3 (Background Keep-Alive): Off is selected by default; user explicitly opts into 30m
+    // 4. Step 3 -> Step 4 (Background Keep-Alive): Off is selected by default; user explicitly opts into 30m
     await act(async () => {
       findBtn('Intro tour next')!.props.onPress();
     });
@@ -5133,7 +5190,7 @@ describe('Session and navigation regressions', () => {
     });
     expect(controls().props.keepAliveMinutes).toBe(30);
 
-    // 4. Android hardware Back inside Step 3 returns to Step 2 rather than closing the app or WebView
+    // 5. Android hardware Back inside Step 4 returns to Step 3 rather than closing the app or WebView
     let handledBack = false;
     await act(async () => {
       for (const listener of mockBackPressListeners) {
@@ -5143,7 +5200,7 @@ describe('Session and navigation regressions', () => {
     expect(handledBack).toBe(true);
     expect(findBtn('Tour notifications All Attention')).toBeDefined();
 
-    // Advance back to Step 3 and finish -> persists completion and closes overlay
+    // Advance back to Step 4 and finish -> persists completion, closes overlay, and restores sidebar handle
     await act(async () => {
       findBtn('Intro tour next')!.props.onPress();
     });
@@ -5151,9 +5208,11 @@ describe('Session and navigation regressions', () => {
       findBtn('Intro tour finish')!.props.onPress();
     });
     expect(findOverlay()).toBeUndefined();
+    expect(controls().props.hideHandle).toBe(false);
+    expect(findBtn('Open Antigravity drawer')).toBeDefined();
     expect(mockSecureStoreData.get('agy_intro_tour_seen_v1')).toBe('true');
 
-    // 5. Reopening from Settings -> Quick Intro Tour & Permissions opens Step 1 and Skip closes cleanly
+    // 6. Reopening from Settings -> Quick Intro Tour & Permissions opens Step 1 (hiding handle again) and Skip closes cleanly
     mockCookieStore.set('https://antigravity.google.com', {
       SID: { name: 'SID', value: 'tour-replay-session', domain: '.google.com' },
     });
@@ -5167,9 +5226,11 @@ describe('Session and navigation regressions', () => {
       replayTourBtn!.props.onPress();
     });
     expect(findOverlay()).toBeDefined();
+    expect(findBtn('Open Antigravity drawer')).toBeUndefined();
     await act(async () => {
       findBtn('Intro tour skip')!.props.onPress();
     });
     expect(findOverlay()).toBeUndefined();
+    expect(findBtn('Open Antigravity drawer')).toBeDefined();
   });
 });

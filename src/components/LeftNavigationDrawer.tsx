@@ -26,6 +26,7 @@ import {
   KEEP_ALIVE_DURATION_OPTIONS,
   PRIVACY_POLICY_URL,
   SOURCE_REPO_URL,
+  TERMS_OF_SERVICE_URL,
 } from '../constants/config';
 import {
   ANTIGRAVITY_THEME,
@@ -88,6 +89,8 @@ export interface LeftNavigationDrawerProps {
   visible: boolean;
   /** When true (tablet viewports), renders as a docked side-by-side sidebar without a dimming backdrop. */
   docked?: boolean;
+  /** When true (e.g., during the onboarding modal), hides the closed left-edge handle so it never overlaps modal controls. */
+  hideHandle?: boolean;
   initialMode?: DrawerMode;
   /** Monotonic counter incremented when a caller explicitly requests switching to `initialMode` (including while docked & already visible). */
   drawerModeRequestKey?: number;
@@ -326,6 +329,7 @@ const SettingsNavIcon: React.FC<{ color: string }> = ({ color }) => (
 export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
   visible,
   docked = false,
+  hideHandle = false,
   initialMode,
   drawerModeRequestKey = 0,
   focusInboxRequestKey = 0,
@@ -1557,8 +1561,9 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
   });
 
   const isDrawerInteractiveOrDragging = visible || isDraggingOpen;
-  // Keep the pull-open handle accessible even while the software keyboard is showing!
-  const isClosedHandleHidden = visible || isDraggingOpen;
+  // Keep the pull-open handle accessible even while the software keyboard is showing,
+  // but hide it completely whenever a top-level modal (such as the Intro Tour) is open.
+  const isClosedHandleHidden = visible || isDraggingOpen || hideHandle;
   const closedHandleTouchHeight = isKeyboardVisible
     ? HANDLE_TOUCH_ZONE_HEIGHT_KEYBOARD
     : HANDLE_TOUCH_ZONE_HEIGHT;
@@ -2103,8 +2108,9 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                             No connected workstations
                           </Text>
                           <Text style={styles.emptySubtitle}>
-                            Run agy --remote-control on your computer, or open a
-                            machine link directly.
+                            Enable Remote Control in Antigravity Desktop
+                            Settings, or run agy remote-control start /
+                            /remote-control in your CLI.
                           </Text>
                           <TouchableOpacity
                             style={styles.emptyActionBtn}
@@ -2790,8 +2796,9 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                             No connected workstations
                           </Text>
                           <Text style={styles.emptySubtitle}>
-                            Run agy --remote-control on your computer, or open a
-                            machine link directly.
+                            Enable Remote Control in Antigravity Desktop
+                            Settings, or run agy remote-control start /
+                            /remote-control in your CLI.
                           </Text>
                           <TouchableOpacity
                             style={styles.emptyActionBtn}
@@ -3591,6 +3598,20 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                       <Text style={styles.footerSeparator}>•</Text>
                       <TouchableOpacity
                         onPress={() =>
+                          void Linking.openURL(TERMS_OF_SERVICE_URL).catch(
+                            () => undefined,
+                          )
+                        }
+                        accessibilityRole="link"
+                        accessibilityLabel="Terms of Service"
+                      >
+                        <Text style={styles.footerLinkText}>
+                          Terms of Service
+                        </Text>
+                      </TouchableOpacity>
+                      <Text style={styles.footerSeparator}>•</Text>
+                      <TouchableOpacity
+                        onPress={() =>
                           void Linking.openURL(SOURCE_REPO_URL).catch(
                             () => undefined,
                           )
@@ -3604,7 +3625,7 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                       </TouchableOpacity>
                     </View>
                     <Text style={styles.footerDisclaimerText}>
-                      Independent client wrapper by Friction Ventures • Not
+                      Independent client by Friction Ventures GmbH • Not
                       affiliated with Google LLC
                     </Text>
                   </View>
@@ -3990,13 +4011,13 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
           isClosedHandleHidden ? styles.closedHandleZoneHidden : null,
         ]}
         hitSlop={{ top: 24, bottom: 24, left: 16, right: 24 }}
-        pointerEvents={visible && !isDraggingOpen ? 'none' : 'auto'}
+        pointerEvents={(visible && !isDraggingOpen) || hideHandle ? 'none' : 'auto'}
         importantForAccessibility={
           isClosedHandleHidden ? 'no-hide-descendants' : 'auto'
         }
         {...closedHandlePanResponder.panHandlers}
       >
-        {!visible || isDraggingOpen ? (
+        {(!visible || isDraggingOpen) && !hideHandle ? (
           <TouchableOpacity
             style={styles.closedHandleButton}
             activeOpacity={0.8}
@@ -5600,6 +5621,7 @@ const styles = StyleSheet.create({
   },
   footerLinksRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 7,
