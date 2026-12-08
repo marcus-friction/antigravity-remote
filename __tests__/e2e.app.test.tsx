@@ -244,6 +244,11 @@ import {
   saveLastActiveUrl,
 } from '../src/services/sessionVault';
 import { computeDrawerWidth, isTabletViewport } from '../src/utils/layout';
+import {
+  DRAWER_CLOSE_SETTLE_DELAY_MS,
+  SCROLL_END_SETTLE_DELAY_MS,
+  THREAD_SELECT_REORDER_DELAY_MS,
+} from '../src/utils/sidebarOrder';
 
 describe('End-to-End <App /> Flow', () => {
   beforeEach(() => {
@@ -4449,6 +4454,407 @@ describe('Session and navigation regressions', () => {
       await act(async () => {
         tree.unmount();
       });
+    });
+
+    it('delays sidebar reordering when selecting unread/error threads in docked Inbox and Projects views, extends on rapid taps, defers while scrolling, and settles after delay or on phone close', async () => {
+      jest.useFakeTimers();
+      let tree: ReactTestRenderer | null = null;
+      try {
+        mockWindowDimensions = { width: 1024, height: 768 };
+
+        mockCookieStore.set('https://antigravity.google.com', {
+          SID: { name: 'SID', value: 'sidebar-calm-sid', domain: '.google.com' },
+        });
+        await backupCookiesFromWebView();
+        await saveLastActiveUrl(
+          'https://antigravity.google.com/r/workstation-1?p=c%2Fidle-new',
+        );
+        mockCookieStore.clear();
+
+        await act(async () => {
+          tree = renderer.create(<App />);
+        });
+
+        const webView = () => tree!.root.findByType('WebView' as any);
+        const controls = () => tree!.root.findByType(LeftNavigationDrawer);
+        const getInboxCardLabels = () =>
+          tree!.root
+            .findAllByType('TouchableOpacity' as any)
+            .filter(
+              (n) =>
+                typeof n.props.accessibilityLabel === 'string' &&
+                n.props.accessibilityLabel.startsWith('Open thread '),
+            )
+            .map((n) => n.props.accessibilityLabel);
+        const getProjectHeaderLabels = () =>
+          tree!.root
+            .findAllByType('TouchableOpacity' as any)
+            .filter(
+              (n) =>
+                typeof n.props.accessibilityLabel === 'string' &&
+                n.props.accessibilityLabel.startsWith('Project '),
+            )
+            .map((n) => n.props.accessibilityLabel);
+
+        const buildSnapshotPayload = (overrides?: {
+          activeCascadeId?: string;
+          u1Viewed?: boolean;
+        }) => {
+          const activeId = overrides?.activeCascadeId ?? 'idle-new';
+          return {
+            type: 'AGY_INBOX_SNAPSHOT',
+            fetchedAtMs: Date.now(),
+            activeUrl: `https://antigravity.google.com/r/workstation-1?p=c%2F${activeId}`,
+            activeInstanceUuid: 'workstation-1',
+            activeCascadeId: activeId,
+            instances: [
+              {
+                uuid: 'workstation-1',
+                name: 'Primary Box',
+                status: 1,
+                projects: [
+                  {
+                    id: 'proj-alpha',
+                    name: 'alpha-repo',
+                    projectResources: {
+                      resources: [{ folderUri: 'file:///work/alpha-repo' }],
+                    },
+                  },
+                  {
+                    id: 'proj-beta',
+                    name: 'beta-repo',
+                    projectResources: {
+                      resources: [{ folderUri: 'file:///work/beta-repo' }],
+                    },
+                  },
+                ],
+                trajectories: {
+                  trajectorySummaries: {
+                    'approval-1': {
+                      summary: 'Approve deploy',
+                      status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+                      waitingSteps: [
+                        { step: { runCommand: { commandLine: 'npm run deploy' } } },
+                      ],
+                      lastModifiedTime: '2026-11-22T10:00:00Z',
+                      workspaces: [{ workspaceFolderAbsoluteUri: 'file:///work/alpha-repo' }],
+                    },
+                    'error-1': {
+                      summary: 'Broken migration',
+                      status: 'CASCADE_RUN_STATUS_IDLE',
+                      latestExecutorTerminationReason: 'EXECUTOR_TERMINATION_REASON_ERROR',
+                      lastUserInputTime: '2026-11-22T09:00:00Z',
+                      lastModifiedTime: '2026-11-22T09:10:00Z',
+                      workspaces: [{ workspaceFolderAbsoluteUri: 'file:///work/beta-repo' }],
+                    },
+                    'unread-1': {
+                      summary: 'Older finished chat',
+                      status: 'CASCADE_RUN_STATUS_IDLE',
+                      lastUserInputTime: '2026-11-22T09:00:00Z',
+                      lastModifiedTime: '2026-11-22T09:30:00Z',
+                      ...(overrides?.u1Viewed
+                        ? { annotations: { lastUserViewTime: '2026-11-22T09:35:00Z' } }
+                        : {}),
+                      workspaces: [{ workspaceFolderAbsoluteUri: 'file:///work/beta-repo' }],
+                    },
+                    'unread-2': {
+                      summary: 'Second finished chat',
+                      status: 'CASCADE_RUN_STATUS_IDLE',
+                      lastUserInputTime: '2026-11-22T09:00:00Z',
+                      lastModifiedTime: '2026-11-22T09:20:00Z',
+                      workspaces: [{ workspaceFolderAbsoluteUri: 'file:///work/beta-repo' }],
+                    },
+                    'running-1': {
+                      summary: 'Live agent run',
+                      status: 'CASCADE_RUN_STATUS_RUNNING',
+                      lastModifiedTime: '2026-11-22T10:05:00Z',
+                      workspaces: [{ workspaceFolderAbsoluteUri: 'file:///work/alpha-repo' }],
+                    },
+                    'idle-new': {
+                      summary: 'Recent idle chat',
+                      status: 'CASCADE_RUN_STATUS_IDLE',
+                      lastUserInputTime: '2026-11-22T10:10:00Z',
+                      lastModifiedTime: '2026-11-22T10:10:00Z',
+                      annotations: { lastUserViewTime: '2026-11-22T10:11:00Z' },
+                      workspaces: [{ workspaceFolderAbsoluteUri: 'file:///work/alpha-repo' }],
+                    },
+                  },
+                },
+              },
+            ],
+          };
+        };
+
+        await act(async () => {
+          webView().props.onMessage({
+            nativeEvent: {
+              url: 'https://antigravity.google.com/r/workstation-1?p=c%2Fidle-new',
+              data: JSON.stringify(buildSnapshotPayload()),
+            },
+          });
+        });
+
+        const initialOrder = [
+          'Open thread Approve deploy',
+          'Open thread Broken migration',
+          'Open thread Older finished chat',
+          'Open thread Second finished chat',
+          'Open thread Live agent run',
+          'Open thread Recent idle chat',
+        ];
+        expect(getInboxCardLabels()).toEqual(initialOrder);
+        expect(controls().props.attentionCount).toBe(4);
+
+        // 1. Tap `Older finished chat` -> immediately clears unread -> idle & updates attentionCount,
+        //    but keeps its card position pinned (does NOT immediately jump below Live agent run / Recent idle chat).
+        const unread1Card = tree!.root.find(
+          (n) => n.props.accessibilityLabel === 'Open thread Older finished chat',
+        );
+        await act(async () => {
+          unread1Card.props.onPress();
+        });
+        expect(controls().props.attentionCount).toBe(3);
+        expect(
+          controls().props.snapshot.threads.find(
+            (t: any) => t.cascadeId === 'unread-1',
+          )?.attentionKind,
+        ).toBe('idle');
+        expect(getInboxCardLabels()).toEqual(initialOrder);
+
+        // Even when a follow-up server poll confirms `unread-1` is read, position stays steady during the hold.
+        await act(async () => {
+          jest.advanceTimersByTime(500);
+          webView().props.onMessage({
+            nativeEvent: {
+              url: 'https://antigravity.google.com/r/workstation-1?p=c%2Funread-1',
+              data: JSON.stringify(
+                buildSnapshotPayload({ activeCascadeId: 'unread-1', u1Viewed: true }),
+              ),
+            },
+          });
+        });
+        expect(getInboxCardLabels()).toEqual(initialOrder);
+
+        // 2. Tap `Second finished chat` 1s later -> resets the settle timer so BOTH stay steady past the first 3s mark!
+        await act(async () => {
+          jest.advanceTimersByTime(1_000);
+        });
+        const unread2Card = tree!.root.find(
+          (n) => n.props.accessibilityLabel === 'Open thread Second finished chat',
+        );
+        await act(async () => {
+          unread2Card.props.onPress();
+        });
+        expect(controls().props.attentionCount).toBe(2);
+        expect(getInboxCardLabels()).toEqual(initialOrder);
+
+        // At +2000ms after tapping unread-2 (3500ms after tapping unread-1), still held!
+        await act(async () => {
+          jest.advanceTimersByTime(THREAD_SELECT_REORDER_DELAY_MS - 1_000);
+        });
+        expect(getInboxCardLabels()).toEqual(initialOrder);
+
+        // Once the full delay elapses after the last tap, both calmly settle into the IDLE section.
+        await act(async () => {
+          jest.advanceTimersByTime(1_050);
+        });
+        expect(getInboxCardLabels()).toEqual([
+          'Open thread Approve deploy',
+          'Open thread Broken migration',
+          'Open thread Live agent run',
+          'Open thread Recent idle chat',
+          'Open thread Older finished chat',
+          'Open thread Second finished chat',
+        ]);
+
+        // 3. On the `Attention` tab, selecting `Broken migration` (error -> idle) keeps it visible in place
+        //    and defers settling while the user is actively dragging the ScrollView.
+        const attentionTabBtn = tree!.root.find(
+          (n) => n.props.accessibilityLabel === 'Inbox tab Needs Attention',
+        );
+        await act(async () => {
+          attentionTabBtn.props.onPress();
+        });
+        expect(getInboxCardLabels()).toEqual([
+          'Open thread Approve deploy',
+          'Open thread Broken migration',
+        ]);
+
+        const errorCard = tree!.root.find(
+          (n) => n.props.accessibilityLabel === 'Open thread Broken migration',
+        );
+        await act(async () => {
+          errorCard.props.onPress();
+        });
+        expect(controls().props.attentionCount).toBe(1);
+        expect(getInboxCardLabels()).toEqual([
+          'Open thread Approve deploy',
+          'Open thread Broken migration',
+        ]);
+
+        const inboxScrollView = tree!.root
+          .findAllByType('ScrollView' as any)
+          .find((n) => typeof n.props.onScrollBeginDrag === 'function')!;
+        expect(inboxScrollView).toBeDefined();
+
+        // Start dragging before delay expires -> stays held even after THREAD_SELECT_REORDER_DELAY_MS
+        await act(async () => {
+          inboxScrollView.props.onScrollBeginDrag();
+          jest.advanceTimersByTime(THREAD_SELECT_REORDER_DELAY_MS + 100);
+        });
+        expect(getInboxCardLabels()).toEqual([
+          'Open thread Approve deploy',
+          'Open thread Broken migration',
+        ]);
+
+        // End drag into momentum scroll -> stays held while momentum is decelerating, then settles immediately on momentum end
+        await act(async () => {
+          inboxScrollView.props.onScrollEndDrag();
+          inboxScrollView.props.onMomentumScrollBegin();
+          jest.advanceTimersByTime(SCROLL_END_SETTLE_DELAY_MS + 100);
+        });
+        expect(getInboxCardLabels()).toEqual([
+          'Open thread Approve deploy',
+          'Open thread Broken migration',
+        ]);
+        await act(async () => {
+          inboxScrollView.props.onMomentumScrollEnd();
+        });
+        expect(getInboxCardLabels()).toEqual(['Open thread Approve deploy']);
+
+        // 4. In `Projects` mode, tapping a thread in a lower project (`alpha-repo`) keeps group order steady
+        //    for THREAD_SELECT_REORDER_DELAY_MS before promoting the newly active project.
+        const projectsModeBtn = tree!.root.find(
+          (n) => n.props.accessibilityLabel === 'Drawer mode Projects',
+        );
+        await act(async () => {
+          projectsModeBtn.props.onPress();
+        });
+        // `error-1` is currently active in `beta-repo`, so `beta-repo` is listed first.
+        expect(getProjectHeaderLabels()).toEqual([
+          'Project beta-repo',
+          'Project alpha-repo',
+        ]);
+
+        const alphaThreadCard = tree!.root.find(
+          (n) =>
+            n.props.accessibilityLabel ===
+            'Open project thread Recent idle chat',
+        );
+        await act(async () => {
+          alphaThreadCard.props.onPress();
+        });
+        // Group order stays steady immediately on tap!
+        expect(getProjectHeaderLabels()).toEqual([
+          'Project beta-repo',
+          'Project alpha-repo',
+        ]);
+        await act(async () => {
+          jest.advanceTimersByTime(THREAD_SELECT_REORDER_DELAY_MS + 50);
+        });
+        expect(getProjectHeaderLabels()).toEqual([
+          'Project alpha-repo',
+          'Project beta-repo',
+        ]);
+
+        // 5. On Phone (overlay modal drawer), tapping an unread thread keeps order steady while
+        //    the drawer slides closed (< DRAWER_CLOSE_SETTLE_DELAY_MS), then settles off-screen.
+        const inboxModeBtn = tree!.root.find(
+          (n) => n.props.accessibilityLabel === 'Drawer mode Inbox',
+        );
+        await act(async () => {
+          inboxModeBtn.props.onPress();
+        });
+        const allTabBtn = tree!.root.find(
+          (n) => n.props.accessibilityLabel === 'Inbox tab All',
+        );
+        await act(async () => {
+          allTabBtn.props.onPress();
+        });
+
+        // Switch viewport to phone and send a fresh unread thread
+        mockWindowDimensions = { width: 390, height: 844 };
+        await act(async () => {
+          tree!.update(<App />);
+        });
+        await act(async () => {
+          webView().props.onMessage({
+            nativeEvent: {
+              url: 'https://antigravity.google.com/r/workstation-1?p=c%2Fidle-new',
+              data: JSON.stringify({
+                ...buildSnapshotPayload({ activeCascadeId: 'idle-new' }),
+                instances: [
+                  {
+                    uuid: 'workstation-1',
+                    name: 'Primary Box',
+                    status: 1,
+                    trajectories: {
+                      trajectorySummaries: {
+                        'phone-unread': {
+                          summary: 'Phone unread chat',
+                          status: 'CASCADE_RUN_STATUS_IDLE',
+                          lastUserInputTime: '2026-11-22T09:00:00Z',
+                          lastModifiedTime: '2026-11-22T09:15:00Z',
+                        },
+                        'idle-new': {
+                          summary: 'Recent idle chat',
+                          status: 'CASCADE_RUN_STATUS_IDLE',
+                          lastUserInputTime: '2026-11-22T10:10:00Z',
+                          lastModifiedTime: '2026-11-22T10:10:00Z',
+                          annotations: { lastUserViewTime: '2026-11-22T10:11:00Z' },
+                        },
+                      },
+                    },
+                  },
+                ],
+              }),
+            },
+          });
+        });
+        await act(async () => {
+          tree!.root
+            .find((n) => n.props.accessibilityLabel === 'Open Antigravity drawer')
+            .props.onPress();
+        });
+        expect(controls().props.visible).toBe(true);
+        expect(getInboxCardLabels()).toEqual([
+          'Open thread Phone unread chat',
+          'Open thread Recent idle chat',
+        ]);
+
+        // Tap unread thread on phone -> drawer starts closing, card stays at index 0 mid-slide!
+        await act(async () => {
+          tree!.root
+            .find(
+              (n) => n.props.accessibilityLabel === 'Open thread Phone unread chat',
+            )
+            .props.onPress();
+        });
+        expect(controls().props.visible).toBe(false);
+        await act(async () => {
+          jest.advanceTimersByTime(150);
+        });
+        expect(getInboxCardLabels()).toEqual([
+          'Open thread Phone unread chat',
+          'Open thread Recent idle chat',
+        ]);
+
+        // Once off-screen after DRAWER_CLOSE_SETTLE_DELAY_MS, order settles quietly before reopen!
+        await act(async () => {
+          jest.advanceTimersByTime(DRAWER_CLOSE_SETTLE_DELAY_MS);
+        });
+        expect(getInboxCardLabels()).toEqual([
+          'Open thread Recent idle chat',
+          'Open thread Phone unread chat',
+        ]);
+      } finally {
+        if (tree) {
+          await act(async () => {
+            tree!.unmount();
+          });
+        }
+        jest.useRealTimers();
+      }
     });
   });
 

@@ -57,6 +57,20 @@ import {
   resolveThreadProjectName,
 } from '../utils/inboxParser';
 import { computeDrawerWidth } from '../utils/layout';
+import {
+  DRAWER_CLOSE_SETTLE_DELAY_MS,
+  InboxOrderHold,
+  MOMENTUM_SCROLL_SETTLE_FALLBACK_MS,
+  ProjectsOrderHold,
+  SCROLL_END_SETTLE_DELAY_MS,
+  THREAD_SELECT_REORDER_DELAY_MS,
+  applyInboxOrderHold,
+  applyProjectsOrderHold,
+  createInboxOrderHold,
+  createProjectsOrderHold,
+  shouldHoldInboxOrderOnSelect,
+  shouldHoldProjectsOrderOnSelect,
+} from '../utils/sidebarOrder';
 import { parseHandoffInput } from '../utils/urlValidator';
 
 export type DrawerMode = 'inbox' | 'projects' | 'usage' | 'settings';
@@ -533,6 +547,11 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
   const [inboxVisibleLimit, setInboxVisibleLimit] = useState<number>(
     INBOX_VISIBLE_PAGE_SIZE,
   );
+  const [inboxOrderHold, setInboxOrderHold] = useState<InboxOrderHold | null>(
+    null,
+  );
+  const [projectsOrderHold, setProjectsOrderHold] =
+    useState<ProjectsOrderHold | null>(null);
   const [expandedProjectThreadLimits, setExpandedProjectThreadLimits] =
     useState<Record<string, number>>({});
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<
@@ -592,6 +611,32 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
   const inboxScrollViewportHeightRef = useRef<number>(0);
   const selectedTabRef = useRef<InboxFilterTab>(selectedTab);
   selectedTabRef.current = selectedTab;
+  const activeModeRef = useRef<DrawerMode>(activeMode);
+  activeModeRef.current = activeMode;
+  const searchQueryRef = useRef<string>(searchQuery);
+  searchQueryRef.current = searchQuery;
+  const snapshotRef = useRef<InboxSnapshot>(snapshot);
+  snapshotRef.current = snapshot;
+  const activeUrlRef = useRef<string | null | undefined>(activeUrl);
+  activeUrlRef.current = activeUrl;
+  const inboxOrderHoldRef = useRef<InboxOrderHold | null>(inboxOrderHold);
+  inboxOrderHoldRef.current = inboxOrderHold;
+  const projectsOrderHoldRef = useRef<ProjectsOrderHold | null>(
+    projectsOrderHold,
+  );
+  projectsOrderHoldRef.current = projectsOrderHold;
+  const reorderSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const closeSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollEndSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const isListDraggingRef = useRef<boolean>(false);
+  const isListMomentumScrollingRef = useRef<boolean>(false);
+  const deferredReorderSettleRef = useRef<boolean>(false);
+  const displayedInboxThreadsRef = useRef<InboxThreadItem[]>([]);
+  const displayedProjectGroupsRef = useRef<InboxProjectGroup[]>([]);
   const inboxScrollOffsetsRef = useRef<Record<InboxFilterTab, number>>({
     all: 0,
     attention: 0,
@@ -671,6 +716,171 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
     return undefined;
   }, [handleNudgeX, showGuidanceHint]);
 
+  const clearOrderHolds = useCallback(() => {
+    if (reorderSettleTimerRef.current) {
+      clearTimeout(reorderSettleTimerRef.current);
+      reorderSettleTimerRef.current = null;
+    }
+    if (closeSettleTimerRef.current) {
+      clearTimeout(closeSettleTimerRef.current);
+      closeSettleTimerRef.current = null;
+    }
+    if (scrollEndSettleTimerRef.current) {
+      clearTimeout(scrollEndSettleTimerRef.current);
+      scrollEndSettleTimerRef.current = null;
+    }
+    isListDraggingRef.current = false;
+    isListMomentumScrollingRef.current = false;
+    deferredReorderSettleRef.current = false;
+    if (inboxOrderHoldRef.current !== null) {
+      inboxOrderHoldRef.current = null;
+      setInboxOrderHold(null);
+    }
+    if (projectsOrderHoldRef.current !== null) {
+      projectsOrderHoldRef.current = null;
+      setProjectsOrderHold(null);
+    }
+  }, []);
+
+  const armMomentumSettleFallback = useCallback(() => {
+    if (scrollEndSettleTimerRef.current) {
+      clearTimeout(scrollEndSettleTimerRef.current);
+    }
+    scrollEndSettleTimerRef.current = setTimeout(() => {
+      scrollEndSettleTimerRef.current = null;
+      isListMomentumScrollingRef.current = false;
+      if (!isListDraggingRef.current && deferredReorderSettleRef.current) {
+        clearOrderHolds();
+      }
+    }, MOMENTUM_SCROLL_SETTLE_FALLBACK_MS);
+    (scrollEndSettleTimerRef.current as { unref?: () => void })?.unref?.();
+  }, [clearOrderHolds]);
+
+  const scheduleReorderSettle = useCallback(() => {
+    if (reorderSettleTimerRef.current) {
+      clearTimeout(reorderSettleTimerRef.current);
+    }
+    if (scrollEndSettleTimerRef.current) {
+      clearTimeout(scrollEndSettleTimerRef.current);
+      scrollEndSettleTimerRef.current = null;
+    }
+    deferredReorderSettleRef.current = false;
+    reorderSettleTimerRef.current = setTimeout(() => {
+      reorderSettleTimerRef.current = null;
+      if (isListDraggingRef.current) {
+        deferredReorderSettleRef.current = true;
+        return;
+      }
+      if (isListMomentumScrollingRef.current) {
+        deferredReorderSettleRef.current = true;
+        armMomentumSettleFallback();
+        return;
+      }
+      clearOrderHolds();
+    }, THREAD_SELECT_REORDER_DELAY_MS);
+    (reorderSettleTimerRef.current as { unref?: () => void })?.unref?.();
+  }, [armMomentumSettleFallback, clearOrderHolds]);
+
+  const handleListScrollBeginDrag = useCallback(() => {
+    isListDraggingRef.current = true;
+    isListMomentumScrollingRef.current = false;
+    if (scrollEndSettleTimerRef.current) {
+      clearTimeout(scrollEndSettleTimerRef.current);
+      scrollEndSettleTimerRef.current = null;
+    }
+  }, []);
+
+  const handleListScrollEndDrag = useCallback(() => {
+    isListDraggingRef.current = false;
+    if (!deferredReorderSettleRef.current) {
+      return;
+    }
+    if (scrollEndSettleTimerRef.current) {
+      clearTimeout(scrollEndSettleTimerRef.current);
+    }
+    scrollEndSettleTimerRef.current = setTimeout(() => {
+      scrollEndSettleTimerRef.current = null;
+      if (
+        !isListDraggingRef.current &&
+        !isListMomentumScrollingRef.current &&
+        deferredReorderSettleRef.current
+      ) {
+        clearOrderHolds();
+      }
+    }, SCROLL_END_SETTLE_DELAY_MS);
+    (scrollEndSettleTimerRef.current as { unref?: () => void })?.unref?.();
+  }, [clearOrderHolds]);
+
+  const handleListMomentumScrollBegin = useCallback(() => {
+    isListMomentumScrollingRef.current = true;
+    if (!deferredReorderSettleRef.current) {
+      return;
+    }
+    armMomentumSettleFallback();
+  }, [armMomentumSettleFallback]);
+
+  const handleListMomentumScrollEnd = useCallback(() => {
+    isListMomentumScrollingRef.current = false;
+    if (scrollEndSettleTimerRef.current) {
+      clearTimeout(scrollEndSettleTimerRef.current);
+      scrollEndSettleTimerRef.current = null;
+    }
+    if (!isListDraggingRef.current && deferredReorderSettleRef.current) {
+      clearOrderHolds();
+    }
+  }, [clearOrderHolds]);
+
+  useEffect(() => {
+    return () => {
+      if (reorderSettleTimerRef.current) {
+        clearTimeout(reorderSettleTimerRef.current);
+        reorderSettleTimerRef.current = null;
+      }
+      if (closeSettleTimerRef.current) {
+        clearTimeout(closeSettleTimerRef.current);
+        closeSettleTimerRef.current = null;
+      }
+      if (scrollEndSettleTimerRef.current) {
+        clearTimeout(scrollEndSettleTimerRef.current);
+        scrollEndSettleTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const hasSearchQuery = searchQuery.trim().length > 0;
+  const hasActiveOrderHold = Boolean(inboxOrderHold || projectsOrderHold);
+
+  useEffect(() => {
+    clearOrderHolds();
+  }, [activeMode, clearOrderHolds, hasSearchQuery, selectedTab]);
+
+  useEffect(() => {
+    if (closeSettleTimerRef.current) {
+      clearTimeout(closeSettleTimerRef.current);
+      closeSettleTimerRef.current = null;
+    }
+    if (!visible) {
+      isListDraggingRef.current = false;
+      isListMomentumScrollingRef.current = false;
+    }
+    if (visible || isDraggingOpen || !hasActiveOrderHold) {
+      return;
+    }
+    closeSettleTimerRef.current = setTimeout(() => {
+      closeSettleTimerRef.current = null;
+      if (!visibleRef.current && !isDraggingOpenRef.current) {
+        clearOrderHolds();
+      }
+    }, DRAWER_CLOSE_SETTLE_DELAY_MS);
+    (closeSettleTimerRef.current as { unref?: () => void })?.unref?.();
+    return () => {
+      if (closeSettleTimerRef.current) {
+        clearTimeout(closeSettleTimerRef.current);
+        closeSettleTimerRef.current = null;
+      }
+    };
+  }, [clearOrderHolds, hasActiveOrderHold, isDraggingOpen, visible]);
+
   const resetInboxScrollState = useCallback(() => {
     inboxScrollOffsetsRef.current = { all: 0, attention: 0, running: 0 };
     pendingInboxScrollRestoreRef.current = null;
@@ -683,9 +893,10 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
       setCollapsedProjectIds({});
       setExpandedProjectThreadLimits({});
       setInboxVisibleLimit(INBOX_VISIBLE_PAGE_SIZE);
+      clearOrderHolds();
       resetInboxScrollState();
     }
-  }, [resetInboxScrollState, stage]);
+  }, [clearOrderHolds, resetInboxScrollState, stage]);
 
   useEffect(() => {
     if (activeMode !== 'inbox' || searchQuery.trim().length > 0) {
@@ -832,8 +1043,9 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
       setActiveMode('inbox');
       setIsMachineMenuOpen(false);
       setSelectedTab((prev) => (prev === 'running' ? 'all' : prev));
+      clearOrderHolds();
     }
-  }, [focusInboxRequestKey]);
+  }, [clearOrderHolds, focusInboxRequestKey]);
 
   useEffect(() => {
     const parkedX = -(drawerWidth + CLOSED_PARK_EXTRA_OFFSET);
@@ -1246,16 +1458,35 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
     setInboxVisibleLimit(INBOX_VISIBLE_PAGE_SIZE);
   }, [selectedTab]);
 
+  const displayedInboxThreads = useMemo(() => {
+    if (searchQuery.trim().length > 0) {
+      return filteredThreads;
+    }
+    return applyInboxOrderHold({
+      hold: inboxOrderHold,
+      selectedTab,
+      allSnapshotThreads: snapshot.threads,
+      filteredThreads,
+    });
+  }, [
+    filteredThreads,
+    inboxOrderHold,
+    searchQuery,
+    selectedTab,
+    snapshot.threads,
+  ]);
+  displayedInboxThreadsRef.current = displayedInboxThreads;
+
   const visibleInboxThreads = useMemo(() => {
     if (
       searchQuery.trim().length > 0 ||
-      filteredThreads.length <= inboxVisibleLimit
+      displayedInboxThreads.length <= inboxVisibleLimit
     ) {
-      return filteredThreads;
+      return displayedInboxThreads;
     }
     let minPinnedOrActiveCount = 0;
-    for (let i = 0; i < filteredThreads.length; i++) {
-      const t = filteredThreads[i];
+    for (let i = 0; i < displayedInboxThreads.length; i++) {
+      const t = displayedInboxThreads[i];
       if (
         t.needsAttention ||
         t.attentionKind === 'running' ||
@@ -1266,12 +1497,12 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
       }
     }
     const effectiveLimit = Math.max(inboxVisibleLimit, minPinnedOrActiveCount);
-    return filteredThreads.slice(0, effectiveLimit);
-  }, [filteredThreads, inboxVisibleLimit, searchQuery]);
+    return displayedInboxThreads.slice(0, effectiveLimit);
+  }, [displayedInboxThreads, inboxVisibleLimit, searchQuery]);
 
   const hiddenInboxThreadCount = Math.max(
     0,
-    filteredThreads.length - visibleInboxThreads.length,
+    displayedInboxThreads.length - visibleInboxThreads.length,
   );
 
   const projectGroups = useMemo(
@@ -1309,6 +1540,17 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
     }
     return result;
   }, [projectGroups, searchQuery]);
+
+  const displayedProjectGroups = useMemo(() => {
+    if (searchQuery.trim().length > 0) {
+      return filteredProjectGroups;
+    }
+    return applyProjectsOrderHold({
+      hold: projectsOrderHold,
+      groups: filteredProjectGroups,
+    });
+  }, [filteredProjectGroups, projectsOrderHold, searchQuery]);
+  displayedProjectGroupsRef.current = displayedProjectGroups;
 
   const allProjectsCollapsed = useMemo(
     () =>
@@ -1663,6 +1905,7 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
     const targetUrl = `https://antigravity.google.com${accountPathPrefix}/r/${encodeURIComponent(
       inst.uuid,
     )}`;
+    clearOrderHolds();
     resetTransientInputs();
     isDraggingOpenRef.current = false;
     setIsDraggingOpen(false);
@@ -1698,6 +1941,7 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
     setCollapsedProjectIds({});
     setExpandedProjectThreadLimits({});
     setInboxVisibleLimit(INBOX_VISIBLE_PAGE_SIZE);
+    clearOrderHolds();
     resetInboxScrollState();
     isDraggingOpenRef.current = false;
     setIsDraggingOpen(false);
@@ -1776,12 +2020,59 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
 
   const handlePressThreadCard = useCallback(
     (thread: InboxThreadItem) => {
+      isListDraggingRef.current = false;
+      isListMomentumScrollingRef.current = false;
+      const hasActiveSearch = searchQueryRef.current.trim().length > 0;
+      if (!hasActiveSearch) {
+        if (activeModeRef.current === 'inbox') {
+          const tab = selectedTabRef.current;
+          if (
+            shouldHoldInboxOrderOnSelect(thread, inboxOrderHoldRef.current, tab)
+          ) {
+            const nextHold = createInboxOrderHold(
+              tab,
+              displayedInboxThreadsRef.current,
+              thread.id,
+              inboxOrderHoldRef.current,
+            );
+            inboxOrderHoldRef.current = nextHold;
+            setInboxOrderHold(nextHold);
+            scheduleReorderSettle();
+          }
+        } else if (activeModeRef.current === 'projects') {
+          const snap = snapshotRef.current;
+          const isCurrent =
+            thread.isActiveThread ||
+            (snap.activeInstanceUuid === thread.instanceUuid &&
+              snap.activeCascadeId !== null &&
+              (snap.activeCascadeId === thread.cascadeId ||
+                snap.activeCascadeId === thread.trajectoryId)) ||
+            Boolean(
+              activeUrlRef.current &&
+                activeUrlRef.current === thread.targetUrl,
+            );
+          if (
+            shouldHoldProjectsOrderOnSelect(
+              thread,
+              isCurrent,
+              projectsOrderHoldRef.current,
+            )
+          ) {
+            const nextHold = createProjectsOrderHold(
+              displayedProjectGroupsRef.current,
+            );
+            projectsOrderHoldRef.current = nextHold;
+            setProjectsOrderHold(nextHold);
+            scheduleReorderSettle();
+          }
+        }
+      }
       resetTransientInputs();
       isDraggingOpenRef.current = false;
       setIsDraggingOpen(false);
       onSelectThread(thread);
     },
-    [onSelectThread, resetTransientInputs],
+    [onSelectThread, resetTransientInputs, scheduleReorderSettle],
   );
 
   const relativeTimeBucket = useMemo(
@@ -1962,6 +2253,7 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                       style={styles.headerIconBtn}
                       onPress={() => {
                         setIsMachineMenuOpen(false);
+                        clearOrderHolds();
                         onRefreshInbox(false);
                       }}
                       accessibilityRole="button"
@@ -2086,7 +2378,10 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                   {counts.dismissible > 0 ? (
                     <TouchableOpacity
                       style={styles.readAllInlineBtn}
-                      onPress={onMarkAllRead}
+                      onPress={() => {
+                        clearOrderHolds();
+                        onMarkAllRead();
+                      }}
                       accessibilityRole="button"
                       accessibilityLabel="Mark all threads as read"
                     >
@@ -2143,6 +2438,10 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                   scrollEventThrottle={16}
                   onLayout={handleInboxScrollLayout}
                   onScroll={handleInboxScroll}
+                  onScrollBeginDrag={handleListScrollBeginDrag}
+                  onScrollEndDrag={handleListScrollEndDrag}
+                  onMomentumScrollBegin={handleListMomentumScrollBegin}
+                  onMomentumScrollEnd={handleListMomentumScrollEnd}
                   onContentSizeChange={handleInboxContentSizeChange}
                 >
                   {visibleInboxThreads.length > 0 ? (
@@ -2290,7 +2589,10 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                     {counts.dismissible > 0 ? (
                       <TouchableOpacity
                         style={styles.readAllInlineBtn}
-                        onPress={onMarkAllRead}
+                        onPress={() => {
+                          clearOrderHolds();
+                          onMarkAllRead();
+                        }}
                         accessibilityRole="button"
                         accessibilityLabel="Mark all project notifications as read"
                       >
@@ -2386,6 +2688,10 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                   contentContainerStyle={styles.listContent}
                   keyboardShouldPersistTaps="handled"
                   showsVerticalScrollIndicator={false}
+                  onScrollBeginDrag={handleListScrollBeginDrag}
+                  onScrollEndDrag={handleListScrollEndDrag}
+                  onMomentumScrollBegin={handleListMomentumScrollBegin}
+                  onMomentumScrollEnd={handleListMomentumScrollEnd}
                 >
                   {isAddProjectOpen && onCreateProject ? (
                     <View
@@ -2749,8 +3055,8 @@ export const LeftNavigationDrawer: React.FC<LeftNavigationDrawerProps> = ({
                     </View>
                   ) : null}
 
-                  {filteredProjectGroups.length > 0 ? (
-                    filteredProjectGroups.map((group) => {
+                  {displayedProjectGroups.length > 0 ? (
+                    displayedProjectGroups.map((group) => {
                       const isCollapsed =
                         Boolean(collapsedProjectIds[group.id]) &&
                         searchQuery.trim().length === 0;
