@@ -311,19 +311,24 @@ export const INBOX_BRIDGE_SCRIPT = `
     }
 
     function discoverHostNamespaces() {
-      if (cachedProtoNs && cachedProtoNs.ApiServicePromiseClient) {
+      if (
+        cachedProtoNs &&
+        cachedProtoNs.ApiServicePromiseClient &&
+        cachedApiKey &&
+        cachedAuthFirstParty
+      ) {
         return cachedProtoNs;
       }
       if (
+        !cachedProtoNs &&
         window.devtools_jetski_boq_api_proto &&
         window.devtools_jetski_boq_api_proto.ApiServicePromiseClient
       ) {
         cachedProtoNs = window.devtools_jetski_boq_api_proto;
-        return cachedProtoNs;
       }
       var ag = window.default_GoogleAntigravity;
       if (!ag || typeof ag !== 'object') {
-        return null;
+        return cachedProtoNs && cachedProtoNs.ApiServicePromiseClient ? cachedProtoNs : null;
       }
       if (
         ag.K &&
@@ -343,6 +348,9 @@ export const INBOX_BRIDGE_SCRIPT = `
       try {
         keys = Object.keys(ag);
       } catch (_) {}
+      var flatApiClientCtor = null;
+      var flatProxyReqCtor = null;
+      var flatListReqCtor = null;
       for (var i = 0; i < keys.length; i++) {
         var key = keys[i];
         var entry = null;
@@ -351,50 +359,158 @@ export const INBOX_BRIDGE_SCRIPT = `
         } catch (_) {
           continue;
         }
-        if (!entry || typeof entry !== 'object') continue;
+        var entryType = typeof entry;
+        if (!entry || (entryType !== 'object' && entryType !== 'function')) continue;
 
-        if (
-          !cachedProtoNs &&
-          entry.devtools_jetski_boq_api_proto &&
-          entry.devtools_jetski_boq_api_proto.ApiServicePromiseClient
-        ) {
-          cachedProtoNs = entry.devtools_jetski_boq_api_proto;
+        if (entryType === 'object') {
+          if (
+            !cachedProtoNs &&
+            entry.devtools_jetski_boq_api_proto &&
+            entry.devtools_jetski_boq_api_proto.ApiServicePromiseClient
+          ) {
+            cachedProtoNs = entry.devtools_jetski_boq_api_proto;
+          }
+          if (!cachedAuthFirstParty && entry.auth_firstparty) {
+            cachedAuthFirstParty = entry.auth_firstparty;
+          }
+          if (
+            !cachedApiKey &&
+            entry.ConfigService &&
+            typeof entry.ConfigService.API_KEY === 'string'
+          ) {
+            cachedApiKey = entry.ConfigService.API_KEY;
+          }
+          if (
+            entry.GrpcClientService &&
+            entry.GrpcClientService.prototype &&
+            typeof entry.GrpcClientService.prototype.getClient === 'function' &&
+            !entry.GrpcClientService.prototype.getClient.__agyWrapped
+          ) {
+            var origGetClient = entry.GrpcClientService.prototype.getClient;
+            var wrappedGetClient = function() {
+              var c = origGetClient.apply(this, arguments);
+              if (c) capturedApiClient = c;
+              return c;
+            };
+            wrappedGetClient.__agyWrapped = true;
+            entry.GrpcClientService.prototype.getClient = wrappedGetClient;
+          }
+          if (
+            entry.google &&
+            entry.google.gca &&
+            entry.google.gca.aicode &&
+            entry.google.gca.aicode.v1alpha &&
+            entry.google.gca.aicode.v1alpha.JetskiRemoteAgentProxyServiceImmutablePromiseClient
+          ) {
+            hookRemoteAgentClient(
+              entry.google.gca.aicode.v1alpha.JetskiRemoteAgentProxyServiceImmutablePromiseClient
+            );
+          }
         }
-        if (!cachedAuthFirstParty && entry.auth_firstparty) {
-          cachedAuthFirstParty = entry.auth_firstparty;
-        }
+
+        // Support Closure-compiled flat bundles where constructors/classes/helpers are exported
+        // directly on window.default_GoogleAntigravity (\`_\`).
         if (
           !cachedApiKey &&
-          entry.ConfigService &&
-          typeof entry.ConfigService.API_KEY === 'string'
+          typeof entry.API_KEY === 'string' &&
+          /^AIza[0-9A-Za-z_-]{20,}$/.test(entry.API_KEY)
         ) {
-          cachedApiKey = entry.ConfigService.API_KEY;
+          cachedApiKey = entry.API_KEY;
         }
-        if (
-          entry.GrpcClientService &&
-          entry.GrpcClientService.prototype &&
-          typeof entry.GrpcClientService.prototype.getClient === 'function' &&
-          !entry.GrpcClientService.prototype.getClient.__agyWrapped
-        ) {
-          var origGetClient = entry.GrpcClientService.prototype.getClient;
-          var wrappedGetClient = function() {
-            var c = origGetClient.apply(this, arguments);
-            if (c) capturedApiClient = c;
-            return c;
+        if (entryType === 'function') {
+          var proto = entry.prototype;
+          if (proto && typeof proto === 'object') {
+            if (
+              !flatApiClientCtor &&
+              typeof proto.listInstances === 'function' &&
+              typeof proto.proxyCommand === 'function'
+            ) {
+              flatApiClientCtor = entry;
+            }
+            if (
+              !flatProxyReqCtor &&
+              typeof proto.getRpcPath === 'function' &&
+              typeof proto.setPayload === 'function' &&
+              typeof proto.getPayload === 'function'
+            ) {
+              flatProxyReqCtor = entry;
+            }
+            if (
+              !flatListReqCtor &&
+              typeof proto.hasProject === 'function' &&
+              typeof proto.getProject === 'function' &&
+              typeof proto.setProject === 'function' &&
+              typeof proto.clearProject === 'function' &&
+              typeof proto.serializeBinary === 'function' &&
+              typeof proto.getRpcPath !== 'function'
+            ) {
+              flatListReqCtor = entry;
+            }
+            if (
+              typeof proto.getClient === 'function' &&
+              !proto.getClient.__agyWrapped
+            ) {
+              (function(targetProto) {
+                var origFlatGetClient = targetProto.getClient;
+                var wrappedFlatGetClient = function() {
+                  var c = origFlatGetClient.apply(this, arguments);
+                  if (
+                    c &&
+                    typeof c.listInstances === 'function' &&
+                    typeof c.proxyCommand === 'function'
+                  ) {
+                    capturedApiClient = c;
+                  }
+                  return c;
+                };
+                wrappedFlatGetClient.__agyWrapped = true;
+                targetProto.getClient = wrappedFlatGetClient;
+              })(proto);
+            }
+            if (
+              typeof proto.listConversations === 'function' &&
+              !proto.__agyHooked
+            ) {
+              hookRemoteAgentClient(entry);
+            }
+          }
+          if (!cachedAuthFirstParty) {
+            try {
+              var fnSrc = Function.prototype.toString.call(entry);
+              if (fnSrc.indexOf('SAPISID1PHASH') !== -1) {
+                (function(authFn) {
+                  cachedAuthFirstParty = {
+                    getAuthHeaderValueForFirstParty: function(args) {
+                      return authFn(args);
+                    }
+                  };
+                })(entry);
+              }
+            } catch (_) {}
+          }
+        }
+      }
+      if (!cachedProtoNs && flatApiClientCtor && flatProxyReqCtor) {
+        var resolvedListReqCtor = flatListReqCtor;
+        if (!resolvedListReqCtor) {
+          try {
+            var baseMsgCtor = Object.getPrototypeOf(flatProxyReqCtor);
+            if (
+              typeof baseMsgCtor === 'function' &&
+              baseMsgCtor.prototype &&
+              typeof baseMsgCtor.prototype.serialize === 'function'
+            ) {
+              resolvedListReqCtor = baseMsgCtor;
+            }
+          } catch (_) {}
+        }
+        if (resolvedListReqCtor) {
+          cachedProtoNs = {
+            ApiServicePromiseClient: flatApiClientCtor,
+            ListInstancesRequest: resolvedListReqCtor,
+            ProxyCommandRequest: flatProxyReqCtor,
+            __agyFlatClosureProto: true
           };
-          wrappedGetClient.__agyWrapped = true;
-          entry.GrpcClientService.prototype.getClient = wrappedGetClient;
-        }
-        if (
-          entry.google &&
-          entry.google.gca &&
-          entry.google.gca.aicode &&
-          entry.google.gca.aicode.v1alpha &&
-          entry.google.gca.aicode.v1alpha.JetskiRemoteAgentProxyServiceImmutablePromiseClient
-        ) {
-          hookRemoteAgentClient(
-            entry.google.gca.aicode.v1alpha.JetskiRemoteAgentProxyServiceImmutablePromiseClient
-          );
         }
       }
       return cachedProtoNs;
@@ -442,6 +558,73 @@ export const INBOX_BRIDGE_SCRIPT = `
           return p;
         };
       }
+    }
+
+    function extractTargetInstanceUuidFromProxyRequest(reqArg) {
+      if (!reqArg || typeof reqArg !== 'object') return '';
+      try {
+        if (typeof reqArg.getTargetInstanceUuid === 'function') {
+          return String(reqArg.getTargetInstanceUuid() || '');
+        }
+        var internal = reqArg.internalArrayDoNotAccessOrElseMightBeUndefinedWhoKnows;
+        if (Array.isArray(internal) && typeof internal[0] === 'string') {
+          return internal[0];
+        }
+      } catch (_) {}
+      return '';
+    }
+
+    function buildProxyCommandRequest(proto, targetUuid, rpcPath, payloadBytes, headersEntries) {
+      var Ctor = proto && proto.ProxyCommandRequest;
+      if (typeof Ctor !== 'function') {
+        throw new Error('ProxyCommandRequest constructor unavailable');
+      }
+      var hasNamedSetters =
+        Ctor.prototype &&
+        typeof Ctor.prototype.setTargetInstanceUuid === 'function' &&
+        typeof Ctor.prototype.setRpcPath === 'function';
+      var req;
+      if (hasNamedSetters) {
+        req = new Ctor();
+        req.setTargetInstanceUuid(targetUuid);
+        req.setRpcPath(rpcPath);
+        if (payloadBytes && typeof req.setPayload === 'function') {
+          req.setPayload(payloadBytes);
+        }
+        if (headersEntries && headersEntries.length > 0) {
+          if (typeof req.putHeaders === 'function') {
+            for (var i = 0; i < headersEntries.length; i++) {
+              req.putHeaders(headersEntries[i][0], headersEntries[i][1]);
+            }
+          } else if (typeof req.getHeadersMap === 'function') {
+            try {
+              var map = req.getHeadersMap();
+              if (map && typeof map.set === 'function') {
+                for (var j = 0; j < headersEntries.length; j++) {
+                  map.set(headersEntries[j][0], headersEntries[j][1]);
+                }
+              }
+            } catch (_) {}
+          }
+        }
+        return req;
+      }
+      // Closure-minified jspb ProxyCommandRequest:
+      // field 1 (index 0) = target_instance_uuid, field 2 (index 1) = rpc_path,
+      // field 3 (index 2) = payload (set via setPayload), field 4 (index 3) = headers map entries.
+      var initArr = [targetUuid, rpcPath];
+      if (headersEntries && headersEntries.length > 0) {
+        var pairs = [];
+        for (var k = 0; k < headersEntries.length; k++) {
+          pairs.push([headersEntries[k][0], headersEntries[k][1]]);
+        }
+        initArr[3] = pairs;
+      }
+      req = new Ctor(initArr);
+      if (payloadBytes && typeof req.setPayload === 'function') {
+        req.setPayload(payloadBytes);
+      }
+      return req;
     }
 
     function extractCascadeIdFromProxyRequest(reqArg) {
@@ -552,10 +735,7 @@ export const INBOX_BRIDGE_SCRIPT = `
                     rpcPath.indexOf('UpdateConversationAnnotations') !== -1;
 
                   if (isUserInteractionRpc) {
-                    var reqTargetUuid =
-                      reqArg && typeof reqArg.getTargetInstanceUuid === 'function'
-                        ? String(reqArg.getTargetInstanceUuid() || '')
-                        : '';
+                    var reqTargetUuid = extractTargetInstanceUuidFromProxyRequest(reqArg);
                     var reqCascadeId = extractCascadeIdFromProxyRequest(reqArg);
                     result.then(
                       function(res) {
@@ -606,10 +786,7 @@ export const INBOX_BRIDGE_SCRIPT = `
                       function() {}
                     );
                   } else if (isAnnotationMutationRpc || isStructuralMutationRpc) {
-                    var mutTargetUuid =
-                      reqArg && typeof reqArg.getTargetInstanceUuid === 'function'
-                        ? String(reqArg.getTargetInstanceUuid() || '')
-                        : '';
+                    var mutTargetUuid = extractTargetInstanceUuidFromProxyRequest(reqArg);
                     result.then(
                       function() {
                         if (isStopped) return;
@@ -759,15 +936,25 @@ export const INBOX_BRIDGE_SCRIPT = `
       }
 
       if (!standaloneApiClient) {
-        standaloneApiClient = new proto.ApiServicePromiseClient(
-          window.location.origin,
-          null,
-          {
-            format: 'binary',
-            withCredentials: true,
-            credentials: 'include'
-          }
-        );
+        if (proto.ApiServicePromiseClient.length === 2 || proto.__agyFlatClosureProto) {
+          standaloneApiClient = new proto.ApiServicePromiseClient(
+            window.location.origin,
+            {
+              withCredentials: true,
+              credentials: 'include'
+            }
+          );
+        } else {
+          standaloneApiClient = new proto.ApiServicePromiseClient(
+            window.location.origin,
+            null,
+            {
+              format: 'binary',
+              withCredentials: true,
+              credentials: 'include'
+            }
+          );
+        }
       }
 
       return buildStandaloneAuthHeader().then(function(authHeader) {
@@ -785,6 +972,7 @@ export const INBOX_BRIDGE_SCRIPT = `
           meta['X-Goog-Api-Key'] = cachedApiKey;
         }
         meta['X-Goog-AuthUser'] = getAccountSessionIndex();
+        meta['x-antigravity-test-72e4dd1c-e8ae-4e97-873b-c3d3a01b735d'] = 'true';
         if (authHeader) {
           meta['Authorization'] = authHeader;
         }
@@ -871,46 +1059,50 @@ export const INBOX_BRIDGE_SCRIPT = `
     function extractRawPayloadBytes(responseObj) {
       if (!responseObj) return new Uint8Array(0);
       if (typeof responseObj.getPayload_asU8 === 'function') {
-        var bytes = responseObj.getPayload_asU8();
-        if (bytes && bytes.length > 0) {
-          return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-        }
+        try {
+          var bytes = responseObj.getPayload_asU8();
+          if (bytes && bytes.length > 0) {
+            return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          }
+        } catch (_) {}
       }
       if (typeof responseObj.getPayload_asB64 === 'function') {
-        var b64 = responseObj.getPayload_asB64();
-        if (b64 && typeof atob === 'function') {
-          try {
+        try {
+          var b64 = responseObj.getPayload_asB64();
+          if (b64 && typeof atob === 'function') {
             var bin = atob(b64);
             var out = new Uint8Array(bin.length);
             for (var i = 0; i < bin.length; i++) {
               out[i] = bin.charCodeAt(i);
             }
             return out;
-          } catch (_) {}
-        }
+          }
+        } catch (_) {}
       }
       if (typeof responseObj.getPayload === 'function') {
-        var raw = responseObj.getPayload();
-        if (raw instanceof Uint8Array) {
-          return raw;
-        }
-        if (raw && typeof raw.asUint8Array === 'function') {
-          return raw.asUint8Array();
-        }
-        if (typeof raw === 'string' && raw) {
-          try {
-            var decodedBin = atob(raw);
-            var u8 = new Uint8Array(decodedBin.length);
-            for (var j = 0; j < decodedBin.length; j++) {
-              u8[j] = decodedBin.charCodeAt(j);
-            }
-            return u8;
-          } catch (_) {
-            if (typeof TextEncoder === 'function') {
-              return new TextEncoder().encode(raw);
+        try {
+          var raw = responseObj.getPayload();
+          if (raw instanceof Uint8Array) {
+            return raw;
+          }
+          if (raw && typeof raw.asUint8Array === 'function') {
+            return raw.asUint8Array();
+          }
+          if (typeof raw === 'string' && raw) {
+            try {
+              var decodedBin = atob(raw);
+              var u8 = new Uint8Array(decodedBin.length);
+              for (var j = 0; j < decodedBin.length; j++) {
+                u8[j] = decodedBin.charCodeAt(j);
+              }
+              return u8;
+            } catch (_) {
+              if (typeof TextEncoder === 'function') {
+                return new TextEncoder().encode(raw);
+              }
             }
           }
-        }
+        } catch (_) {}
       }
       return new Uint8Array(0);
     }
@@ -922,10 +1114,15 @@ export const INBOX_BRIDGE_SCRIPT = `
         return new TextDecoder('utf-8').decode(bytes);
       }
       if (typeof responseObj.getPayload === 'function') {
-        var raw = responseObj.getPayload();
-        if (typeof raw === 'string' && raw) {
-          return raw;
-        }
+        try {
+          var raw = responseObj.getPayload();
+          if (raw && typeof raw.asStringUtf8 === 'function') {
+            return raw.asStringUtf8();
+          }
+          if (typeof raw === 'string' && raw) {
+            return raw;
+          }
+        } catch (_) {}
       }
       return '';
     }
@@ -1681,23 +1878,18 @@ export const INBOX_BRIDGE_SCRIPT = `
         }, JETBOX_SUMMARIES_TIMEOUT_MS));
 
         try {
-          var req = new ctx.proto.ProxyCommandRequest();
-          req.setTargetInstanceUuid(uuid);
-          req.setRpcPath(JETBOX_SUBSCRIBE_SUMMARIES_PATH);
           var bodyJson = backend ? JSON.stringify({ backend: backend }) : '{}';
-          req.setPayload(encodeConnectEnvelope(bodyJson));
-          if (typeof req.putHeaders === 'function') {
-            req.putHeaders('content-type', 'application/connect+json');
-            req.putHeaders('connect-protocol-version', '1');
-            req.putHeaders('x-is-streaming', 'true');
-          } else if (typeof req.getHeadersMap === 'function') {
-            var map = req.getHeadersMap();
-            if (map && typeof map.set === 'function') {
-              map.set('content-type', 'application/connect+json');
-              map.set('connect-protocol-version', '1');
-              map.set('x-is-streaming', 'true');
-            }
-          }
+          var req = buildProxyCommandRequest(
+            ctx.proto,
+            uuid,
+            JETBOX_SUBSCRIBE_SUMMARIES_PATH,
+            encodeConnectEnvelope(bodyJson),
+            [
+              ['content-type', 'application/connect+json'],
+              ['connect-protocol-version', '1'],
+              ['x-is-streaming', 'true']
+            ]
+          );
           stream = invokeBridgeRpc(function() {
             return ctx.client.streamProxyCommand(req, ctx.metadata);
           });
@@ -1837,22 +2029,12 @@ export const INBOX_BRIDGE_SCRIPT = `
     }
 
     function callProxyJson(ctx, targetUuid, rpcPath, jsonBody, timeoutMs) {
-      var req = new ctx.proto.ProxyCommandRequest();
-      req.setTargetInstanceUuid(targetUuid);
-      req.setRpcPath(rpcPath);
-      if (typeof TextEncoder === 'function') {
-        req.setPayload(new TextEncoder().encode(jsonBody));
-      }
-      if (typeof req.putHeaders === 'function') {
-        req.putHeaders('content-type', 'application/json');
-        req.putHeaders('connect-protocol-version', '1');
-      } else if (typeof req.getHeadersMap === 'function') {
-        var map = req.getHeadersMap();
-        if (map && typeof map.set === 'function') {
-          map.set('content-type', 'application/json');
-          map.set('connect-protocol-version', '1');
-        }
-      }
+      var payloadBytes =
+        typeof TextEncoder === 'function' ? new TextEncoder().encode(jsonBody) : null;
+      var req = buildProxyCommandRequest(ctx.proto, targetUuid, rpcPath, payloadBytes, [
+        ['content-type', 'application/json'],
+        ['connect-protocol-version', '1']
+      ]);
       var rpcTimeout =
         typeof timeoutMs === 'number' && timeoutMs > 0
           ? timeoutMs

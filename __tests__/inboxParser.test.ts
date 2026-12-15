@@ -6128,4 +6128,210 @@ describe('inboxParser', () => {
     });
     expect(reappeared.notification?.shouldAlert).toBe(false);
   });
+
+  it('discovers Closure-compiled flat window.default_GoogleAntigravity exports and builds JSPB ProxyCommandRequests', async () => {
+    const postedToNative: any[] = [];
+    const seenClientCtorArgs: Array<{ hostname: string; options: any }> = [];
+    const seenListCalls: Array<{ meta: Record<string, string> }> = [];
+    const seenProxyCalls: Array<{
+      arr: any[];
+      rpcPath: string;
+      meta: Record<string, string>;
+    }> = [];
+
+    class FakeJspbMessage {
+      internalArrayDoNotAccessOrElseMightBeUndefinedWhoKnows: any[];
+      constructor(arr?: any[]) {
+        this.internalArrayDoNotAccessOrElseMightBeUndefinedWhoKnows = Array.isArray(arr)
+          ? arr.slice()
+          : [];
+      }
+      serialize() {
+        return JSON.stringify(this.internalArrayDoNotAccessOrElseMightBeUndefinedWhoKnows);
+      }
+    }
+
+    class FlatListInstancesRequest extends FakeJspbMessage {
+      hasProject() {
+        return false;
+      }
+      clearProject() {}
+      setProject() {}
+      getProject() {
+        return '';
+      }
+      serializeBinary() {
+        return new Uint8Array(0);
+      }
+    }
+
+    class FlatProxyCommandRequest extends FakeJspbMessage {
+      getRpcPath() {
+        return this.internalArrayDoNotAccessOrElseMightBeUndefinedWhoKnows[1] || '';
+      }
+      getPayload() {
+        return this.internalArrayDoNotAccessOrElseMightBeUndefinedWhoKnows[2];
+      }
+      setPayload(bytes: Uint8Array) {
+        this.internalArrayDoNotAccessOrElseMightBeUndefinedWhoKnows[2] = bytes;
+        return this;
+      }
+      // Simulate unloaded Closure lazy chunk stub (_.ra(39))
+      getHeadersMap() {
+        throw new TypeError("Cannot read properties of undefined (reading 'apply')");
+      }
+    }
+
+    function FlatApiClient(this: any, hostname: string, options: any) {
+      seenClientCtorArgs.push({ hostname, options });
+      this.hostname_ = hostname;
+      this.options_ = options;
+    }
+    FlatApiClient.prototype.listInstances = function (_req: any, meta: Record<string, string>) {
+      seenListCalls.push({ meta: { ...meta } });
+      return Promise.resolve({
+        getInstancesList: () => [
+          {
+            getUuid: () => 'do-dev',
+            getStatus: () => 1,
+            getMetadata: () => ({
+              getName: () => 'do-dev',
+              getVersion: () => '1.0.0',
+            }),
+            getStatusLastUpdatedAt: () => ({ getSeconds: () => 1700000000 }),
+          },
+        ],
+      });
+    };
+    FlatApiClient.prototype.proxyCommand = function (
+      req: FlatProxyCommandRequest,
+      meta: Record<string, string>,
+    ) {
+      seenProxyCalls.push({
+        arr: req.internalArrayDoNotAccessOrElseMightBeUndefinedWhoKnows.slice(),
+        rpcPath: req.getRpcPath(),
+        meta: { ...meta },
+      });
+      const jsonBytes = new TextEncoder().encode(
+        JSON.stringify({
+          trajectorySummaries: {
+            c1: {
+              summary: 'Closure Bridge Thread',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 3,
+            },
+          },
+        }),
+      );
+      return Promise.resolve({
+        // Simulate unloaded Closure lazy stub for getPayload_asU8 (_.ra(28))
+        getPayload_asU8() {
+          throw new TypeError("Cannot read properties of undefined (reading 'apply')");
+        },
+        getPayload() {
+          return {
+            asUint8Array: () => jsonBytes,
+            asStringUtf8: () => new TextDecoder().decode(jsonBytes),
+          };
+        },
+      });
+    };
+
+    class FlatConfigService {
+      static API_KEY = 'AIzaSyCUicsvglkMf8CM2MPlGjopIcIxu3VJEDU';
+    }
+
+    class FlatGrpcClientService {
+      getClient() {
+        return new (FlatApiClient as any)('https://antigravity.google.com', {
+          withCredentials: true,
+        });
+      }
+    }
+
+    function flatSapisidAuth() {
+      // Matches Closure SAPISID1PHASH auth helper signature
+      return 'SAPISID1PHASH 1700000000_mockhash';
+    }
+
+    const sandboxWin: any = {
+      location: {
+        origin: 'https://antigravity.google.com',
+        pathname: '/r/do-dev',
+        search: '?p=c%2Fc1',
+        href: 'https://antigravity.google.com/r/do-dev?p=c%2Fc1',
+      },
+      history: { state: null, replaceState: () => {} },
+      navigator: { onLine: true },
+      document: {
+        cookie: 'SAPISID=test',
+        visibilityState: 'visible',
+        querySelectorAll: () => [],
+      },
+      default_GoogleAntigravity: {
+        hn: FlatConfigService,
+        ps: FlatApiClient,
+        fr: FlatListInstancesRequest,
+        cr: FlatProxyCommandRequest,
+        ct: FlatGrpcClientService,
+        jm: flatSapisidAuth,
+      },
+      ReactNativeWebView: {
+        postMessage: (raw: string) => postedToNative.push(JSON.parse(raw)),
+      },
+      addEventListener: () => {},
+      TextEncoder,
+      TextDecoder,
+      URL,
+      URLSearchParams,
+      setTimeout: (fn: () => void) => {
+        return 1;
+      },
+      clearTimeout: () => {},
+      setInterval: () => 2,
+      clearInterval: () => {},
+    };
+    sandboxWin.window = sandboxWin;
+
+    const context = vm.createContext(sandboxWin);
+    vm.runInContext(INBOX_BRIDGE_SCRIPT, context);
+
+    expect(sandboxWin.__agyInboxBridge.installHooks()).toBe(true);
+    await sandboxWin.__agyInboxBridge.refresh(false, false, { lightweight: true });
+
+    expect(seenClientCtorArgs).toHaveLength(1);
+    expect(seenClientCtorArgs[0].hostname).toBe('https://antigravity.google.com');
+    expect(seenClientCtorArgs[0].options).toMatchObject({ withCredentials: true });
+
+    expect(seenListCalls).toHaveLength(1);
+    expect(seenListCalls[0].meta['X-Goog-Api-Key']).toBe(
+      'AIzaSyCUicsvglkMf8CM2MPlGjopIcIxu3VJEDU',
+    );
+    expect(seenListCalls[0].meta['Authorization']).toBe('SAPISID1PHASH 1700000000_mockhash');
+    expect(seenListCalls[0].meta['x-antigravity-test-72e4dd1c-e8ae-4e97-873b-c3d3a01b735d']).toBe(
+      'true',
+    );
+
+    const trajCall = seenProxyCalls.find((c) => c.rpcPath.includes('GetAllCascadeTrajectories'));
+    expect(trajCall).toBeDefined();
+    expect(trajCall!.arr[0]).toBe('do-dev');
+    expect(trajCall!.arr[1]).toBe(
+      '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories',
+    );
+    expect(new TextDecoder().decode(trajCall!.arr[2])).toBe('{}');
+    expect(trajCall!.arr[3]).toEqual([
+      ['content-type', 'application/json'],
+      ['connect-protocol-version', '1'],
+    ]);
+
+    const snapshot = [...postedToNative]
+      .reverse()
+      .find((m) => m.type === 'AGY_INBOX_SNAPSHOT' && Array.isArray(m.instances));
+    expect(snapshot).toBeDefined();
+    expect(snapshot.error).toBeFalsy();
+    expect(snapshot.instances[0].uuid).toBe('do-dev');
+    expect(snapshot.instances[0].trajectories.c1.summary).toBe('Closure Bridge Thread');
+
+    sandboxWin.__agyInboxBridge.stop();
+  });
 });
