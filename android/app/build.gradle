@@ -92,8 +92,8 @@ android {
         applicationId 'com.frictionventures.antigravityremote'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 22
-        versionName "1.6.3"
+        versionCode 23
+        versionName "1.6.4"
 
         buildConfigField "String", "REACT_NATIVE_RELEASE_LEVEL", "\"${findProperty('reactNativeReleaseLevel') ?: 'stable'}\""
     }

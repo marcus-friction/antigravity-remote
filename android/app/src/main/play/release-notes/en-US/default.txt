@@ -1,4 +1,2 @@
-• Much faster live sync: separated quick status & approval polling from heavy historical/project metadata syncs.
-• Fixed redundant notifications and sticky yellow handles right after answering questions or approving actions.
-• Smoother, non-jumpy sidebar with memoized thread cards, deterministic ordering, and progressive pagination.
-• Faster background keep-alive polling and silent Android notification updates that never re-alert for the same prompt.
+• Fixed workstation and thread syncing with Google's updated Closure-compiled Antigravity web bundle.
+• Delayed sidebar thread reordering after selection so lists stay steady while switching conversations.
